@@ -39,7 +39,8 @@ install_token() {
 legacy_token_source() {
     if [ "$1" = "$HOME/.tok/$2" ] && [ ! -e "$1" ] &&
        ! $SUDO test -e "$STATE_HOME/.tok/$2"; then
-        legacy_home=$(getent passwd scan | cut -d: -f6 || true)
+        # macOS has no getent, and no Scan installs to migrate from.
+        legacy_home=$(getent passwd scan 2>/dev/null | cut -d: -f6 || true)
         if [ -n "$legacy_home" ] && $SUDO test -f "$legacy_home/.tok/$2"; then
             (umask 077; $SUDO cat "$legacy_home/.tok/$2" > "$DEPLOY_TMP/legacy-$2") ||
                 die "could not migrate Scan's $2 credential"

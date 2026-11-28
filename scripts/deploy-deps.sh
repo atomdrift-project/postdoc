@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shared runtime prerequisites for the Linux and FreeBSD deploy scripts.
+# Shared runtime prerequisites for the Linux, FreeBSD and macOS deploy scripts.
 # Source after defining SUDO, log, and die. No work is performed on sourcing.
 
 # Match the service, not the operator's private PATH (ProtectHome hides it).
@@ -29,6 +29,8 @@ install_runtime_package() {
         pacman) $SUDO pacman -S --needed --noconfirm "$1" ;;
         xbps)   $SUDO xbps-install -Sy "$1" ;;
         pkg)    $SUDO pkg install -y "$1" ;;
+        # Homebrew refuses to run as root.
+        brew)   brew install "$1" ;;
     esac
 }
 
@@ -45,6 +47,9 @@ ensure_runtime_tools() {
     if [ "$1" = FreeBSD ]; then
         command -v pkg >/dev/null 2>&1 || die "pkg is required to install:$runtime_missing"
         RUNTIME_PKG=pkg
+    elif [ "$1" = Darwin ]; then
+        command -v brew >/dev/null 2>&1 || die "Homebrew is required to install:$runtime_missing"
+        RUNTIME_PKG=brew
     elif command -v apt-get >/dev/null 2>&1; then RUNTIME_PKG=apt
     elif command -v dnf >/dev/null 2>&1; then RUNTIME_PKG=dnf
     elif command -v yum >/dev/null 2>&1; then RUNTIME_PKG=yum
@@ -63,6 +68,7 @@ ensure_runtime_tools() {
         # Prefer current names, retaining older distro names as fallbacks.
         case "$runtime_tool:$RUNTIME_PKG" in
             7zip:pkg) runtime_candidates="7-zip p7zip" ;;
+            7zip:brew) runtime_candidates="sevenzip p7zip" ;;
             7zip:apt) runtime_candidates="7zip p7zip-full" ;;
             7zip:*)   runtime_candidates="7zip p7zip" ;;
             upx:apt)  runtime_candidates="upx-ucl upx" ;;

@@ -89,7 +89,10 @@ class RolloutTests(unittest.TestCase):
             (configs / "worker.json").write_text(json.dumps(worker if worker is not None else dict(URL="https://custom-worker.example")))
             script = root / "rollout.sh"
             source = (SCRIPTS / "rollout.sh").read_text()
-            source = source.replace("/etc/systemd/system", str(units)).replace("/etc/postdoc", str(configs))
+            # Every platform's paths, so the host running the test cannot leak in.
+            for old, new in (("/etc/systemd/system", units), ("/Library/LaunchDaemons", units),
+                             ("/usr/local/etc/postdoc", configs), ("/etc/postdoc", configs)):
+                source = source.replace(old, str(new))
             script.write_text(source)
             # MIN_FREE_GB=0 unless a test sets it: the preflight reads the real
             # disk, and a test must not depend on how full the developer's is.

@@ -226,13 +226,15 @@ unit_live() {
         systemctl is-enabled "$(basename "$1")" >/dev/null 2>&1 ||
             systemctl is-active "$(basename "$1")" >/dev/null 2>&1
         ;;
+    *.plist) [ -f "$1" ] ;;
     *) [ -x "$1" ] && grep -q '_enable' "$1" 2>/dev/null ;;
     esac
 }
 
 worker_unit=""
 for f in /etc/systemd/system/postdoc-worker.service \
-         /usr/local/etc/rc.d/postdoc_worker; do
+         /usr/local/etc/rc.d/postdoc_worker \
+         /Library/LaunchDaemons/dev.atomdrift.postdoc-worker.plist; do
     if unit_live "$f"; then worker_unit="$f"; break; fi
 done
 
@@ -245,7 +247,8 @@ if [ -z "$worker_unit" ] && sc.exe query postdoc-worker >/dev/null 2>&1; then
 fi
 server_unit=""
 for f in /etc/systemd/system/postdoc.service \
-         /usr/local/etc/rc.d/postdoc; do
+         /usr/local/etc/rc.d/postdoc \
+         /Library/LaunchDaemons/dev.atomdrift.postdoc.plist; do
     if unit_live "$f"; then server_unit="$f"; break; fi
 done
 if [ -z "$server_unit" ] && sc.exe query postdoc >/dev/null 2>&1; then
@@ -272,7 +275,7 @@ mk=make
 
 if [ -n "$server_unit" ]; then
     config=/etc/postdoc/serve.json
-    [ "$(uname -s)" != FreeBSD ] || config=/usr/local/etc/postdoc/serve.json
+    case "$(uname -s)" in FreeBSD|Darwin) config=/usr/local/etc/postdoc/serve.json ;; esac
     saved=$(mktemp)
     if [ "$server_unit" = service:postdoc ]; then
         state_home=$(nssm get postdoc AppDirectory | tr -d '\000\r')
@@ -290,7 +293,7 @@ if [ -n "$server_unit" ]; then
     $mk deploy-server PULL=0
 elif [ -n "$worker_unit" ]; then
     config=/etc/postdoc/worker.json
-    [ "$(uname -s)" != FreeBSD ] || config=/usr/local/etc/postdoc/worker.json
+    case "$(uname -s)" in FreeBSD|Darwin) config=/usr/local/etc/postdoc/worker.json ;; esac
     if [ "$worker_unit" = service:postdoc-worker ]; then
         state_home=$(nssm get postdoc-worker AppDirectory | tr -d '\000\r')
         config="$state_home/deploy-worker.json"

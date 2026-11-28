@@ -4,6 +4,7 @@ import functools
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shlex
 import sys
@@ -156,6 +157,38 @@ def main():
             if name in ("SCAN_LLM_MODEL", "CLEAVE_TRAITS_DIR") and not value:
                 continue
             print("Environment=" + json.dumps(name + "=" + value.replace("%", "%%"), ensure_ascii=False))
+    elif command == "plist":
+        label, mode, url, home, binary, user, service_path, logfile = args
+        env = {"HOME": home, "PATH": service_path, "SCAN_LLM": os.environ.get("LLM", ""),
+               # launchd gives a daemon no TMPDIR, and periodic(8) sweeps /tmp.
+               "TMPDIR": home + "/tmp/", "RUST_BACKTRACE": "1", "RUST_LIB_BACKTRACE": "0"}
+        for key, name in (("LLM_MODEL", "SCAN_LLM_MODEL"), ("TRAITS_DIR", "CLEAVE_TRAITS_DIR")):
+            if os.environ.get(key):
+                env[name] = os.environ[key]
+        job = {
+            "Label": label,
+            "UserName": user,
+            "GroupName": user,
+            "ProgramArguments": [binary, *arguments(mode, url, home)],
+            "EnvironmentVariables": env,
+            "WorkingDirectory": home,
+            "RunAtLoad": True,
+            # Restart after any exit, so an OOM kill or a panic self-heals.
+            "KeepAlive": True,
+            "ThrottleInterval": 10,
+            # Seconds to drain in-flight analyses before SIGKILL; hopper
+            # re-leases anything unfinished.
+            "ExitTimeOut": 30,
+            "ProcessType": "Standard",
+            # Applied by launchd before it drops to the service user.
+            "Nice": int(os.environ.get("NICE") or -20),
+            "Umask": 0o077,
+            # launchd's default is 256 descriptors.
+            "SoftResourceLimits": {"NumberOfFiles": 65536},
+            "StandardOutPath": logfile,
+            "StandardErrorPath": logfile,
+        }
+        sys.stdout.buffer.write(plistlib.dumps(job))
     elif command == "save":
         mode, url = args
         settings = {key: os.environ[key] for key in KEYS if key in os.environ}

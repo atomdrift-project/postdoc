@@ -206,9 +206,9 @@ install-precommit:
 
 # --- Deployment --------------------------------------------------------------
 #
-# Three platforms, one contract: the deploy passes the hopper addresses and installs
+# Four platforms, one contract: the deploy passes the hopper addresses and installs
 # the distinct API and hopper credentials; the binary defaults the rest. What
-# differs per platform is supervision (systemd, rc.d, NSSM) and
+# differs per platform is supervision (systemd, rc.d, launchd, NSSM) and
 # the allocator tuning FreeBSD needs in its unit because it uses libc's
 # jemalloc rather than the one linked into the binary.
 
@@ -285,11 +285,12 @@ _deploy:
 	@case "$$(uname -s)" in \
 	  Linux)   ./scripts/deploy.sh "$(MODE)" "$(URL)" "target/release/$(BINARY)" ;; \
 	  FreeBSD) ./scripts/deploy-freebsd.sh "$(MODE)" "$(URL)" "target/release/$(BINARY)" ;; \
+	  Darwin)  ./scripts/deploy-macos.sh "$(MODE)" "$(URL)" "target/release/$(BINARY)" ;; \
 	  MINGW*|MSYS*|CYGWIN*) \
 	           if command -v pwsh >/dev/null 2>&1; then ps=pwsh; else ps=powershell; fi; \
 	           "$$ps" -NoProfile -ExecutionPolicy Bypass \
 	             -File scripts/deploy-windows.ps1 -Mode "$(MODE)" -Url "$(URL)" ;; \
-	  *) echo "error: no deploy path for $$(uname -s); supported: Linux, FreeBSD, Windows" >&2; \
+	  *) echo "error: no deploy path for $$(uname -s); supported: Linux, FreeBSD, macOS, Windows" >&2; \
 	     exit 1 ;; \
 	esac
 

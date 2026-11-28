@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import shlex
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
+UNIX = ("Linux", "FreeBSD", "Darwin")
+SCRIPT = {"Linux": "deploy.sh", "FreeBSD": "deploy-freebsd.sh", "Darwin": "deploy-macos.sh"}
 MOCK = r'''#!/usr/bin/python3
 import filecmp, json, os, pathlib, shutil, subprocess, sys
 root = pathlib.Path(os.environ['MOCK_ROOT'])
@@ -39,8 +42,29 @@ if cmd == 'useradd': s['user'] = True; done()
 if cmd == 'readlink': print(os.path.realpath(args[-1])); done()
 if cmd == 'mkdir': pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True); done()
 if cmd == 'chmod':
-    assert args[0] == 'a+x', args
+    if args[0] != 'a+x': done()
     path = pathlib.Path(args[-1]); path.chmod(path.stat().st_mode | 0o111); done()
+if cmd == 'dscl':
+    verb, record = args[1], args[2]
+    kind = 'user' if record.startswith('/Users/') else 'group'
+    if verb == '-list': done()
+    if verb == '-create': s[kind] = True; done()
+    if not s.get(kind): done(56)
+    if record.startswith('/Users/') and args[3:] == ['NFSHomeDirectory']: print('NFSHomeDirectory: ' + s['home'])
+    if record.startswith('/Groups/') and args[3:] == ['PrimaryGroupID']: print('PrimaryGroupID: 400')
+    done()
+if cmd == 'launchctl':
+    verb = args[0]
+    if verb == 'print':
+        if not s.get('loaded'): done(113)
+        print('\tstate = ' + ('running' if s['running'] else 'not running') + '\n\truns = ' + str(s['starts'])); done()
+    if verb == 'bootout': s['loaded'] = False; s['running'] = False; done()
+    if verb in ('bootstrap', 'kickstart'): s['loaded'] = True; s['running'] = True; s['starts'] += 1; done()
+    if verb == 'enable': done()
+    raise AssertionError(args)
+if cmd == 'brew':
+    assert args == ['--prefix'], args
+    print(root / 'brew'); done()
 if cmd == 'grep': done(subprocess.run(['/usr/bin/grep', *args]).returncode)
 if cmd == 'test':
     path = pathlib.Path(args[-1])
@@ -129,9 +153,15 @@ if cmd == 'service':
     if args[-1] in ('restart','start'): s['starts']+=1; s['running']=True; done()
     if args[-1] in ('onestatus','status'): done(0 if args[0].startswith('postdoc') and s['running'] else 1)
     done()
-if cmd in ('chown','touch','journalctl'): done()
+if cmd in ('chown','touch','journalctl','plutil','tail'): done()
 raise AssertionError((cmd,args))
 '''
+
+
+def changes_service(calls):
+    """Whether a deploy touched the host's accounts or services; dscl -read is a lookup."""
+    return any(command in ("install", "useradd", "pw", "service", "systemctl", "launchctl") or
+               (command == "dscl" and "-create" in args) for command, args in calls)
 
 
 class Host:
@@ -157,8 +187,9 @@ class Host:
         self.build.chmod(0o755)
         state = dict(calls=[], user=existing, home=str(self.home), running=False, starts=0, rcconf={})
         (self.root / "state.json").write_text(json.dumps(state))
-        for command in ("doas", "id", "uname", "getent", "pw", "useradd", "readlink", "cmp", "install",
-                        "systemctl", "sysrc", "service", "mv", "chown", "touch", "journalctl", "mkdir", "chmod", "sleep"):
+        for command in ("doas", "sudo", "id", "uname", "getent", "pw", "useradd", "readlink", "cmp", "install",
+                        "systemctl", "sysrc", "service", "mv", "chown", "touch", "journalctl", "mkdir", "chmod", "sleep",
+                        "dscl", "launchctl", "brew", "plutil", "tail"):
             executable = self.bin / command
             executable.write_text(MOCK)
             executable.chmod(0o755)
@@ -169,14 +200,16 @@ class Host:
             executable.write_text("#!/bin/sh\nexit 0\n")
             executable.chmod(0o755)
         # Every filesystem mutation and command stays inside this fixture.
-        for script in ("deploy.sh", "deploy-freebsd.sh"):
+        for script in SCRIPT.values():
             path = self.scripts / script
             source = path.read_text()
             for old, new in (("/var/lib/atomdrift", self.home.parent), ("/var/db/atomdrift/postdoc", self.home),
                              ("/usr/local/etc/postdoc", self.config), ("/etc/postdoc", self.config),
-                             ("/etc/systemd/system", self.units), ("/usr/local/etc/rc.d", self.units)):
+                             ("/etc/systemd/system", self.units), ("/usr/local/etc/rc.d", self.units),
+                             ("/Library/LaunchDaemons", self.units), ("/var/log", self.root)):
                 source = source.replace(old, str(new))
             source = source.replace('PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"', 'PATH="$PATH"')
+            source = source.replace('PATH="/usr/sbin:/sbin:$PATH:/opt/homebrew/bin:/usr/local/bin"', 'PATH="$PATH"')
             path.write_text(source)
         helper = self.scripts / "deploy-deps.sh"
         helper.write_text(helper.read_text().replace("SERVICE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "SERVICE_PATH=" + str(self.bin)))
@@ -187,8 +220,7 @@ class Host:
                         SCANNERS="none")
 
     def run(self, mode="serve", url="https://hopper.example", **env):
-        script = "deploy.sh" if self.platform == "Linux" else "deploy-freebsd.sh"
-        return subprocess.run(["/bin/sh", str(self.scripts / script), mode, url, str(self.build)],
+        return subprocess.run(["/bin/sh", str(self.scripts / SCRIPT[self.platform]), mode, url, str(self.build)],
                               env={**self.env, **env}, capture_output=True, text=True)
 
     def state(self):
@@ -197,10 +229,18 @@ class Host:
     def unit_name(self, mode):
         if self.platform == "Linux":
             return "postdoc.service" if mode == "serve" else "postdoc-worker.service"
+        if self.platform == "Darwin":
+            return "dev.atomdrift.postdoc.plist" if mode == "serve" else "dev.atomdrift.postdoc-worker.plist"
         return "postdoc" if mode == "serve" else "postdoc_worker"
+
+    def job(self, mode):
+        """The launchd job a macOS deploy installed."""
+        return plistlib.loads((self.units / self.unit_name(mode)).read_bytes())
 
     def command(self, mode):
         """The service's command line, environment included, as words."""
+        if self.platform == "Darwin":
+            return self.job(mode)["ProgramArguments"]
         text = (self.units / self.unit_name(mode)).read_text()
         if self.platform == "Linux":
             return shlex.split(next(line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ExecStart=")))
@@ -212,13 +252,15 @@ class Host:
 
     def argv(self, mode):
         words = self.command(mode)
-        return words[words.index(mode, 1 if self.platform == "Linux" else words.index("/usr/bin/env")):]
+        return words[words.index(mode, 1 if self.platform != "FreeBSD" else words.index("/usr/bin/env")):]
 
     def pairs(self, mode):
         words = self.argv(mode)
         return [words[i:i + 2] for i in range(len(words) - 1)]
 
     def environment(self, mode):
+        if self.platform == "Darwin":
+            return [k + "=" + v for k, v in self.job(mode)["EnvironmentVariables"].items()]
         if self.platform == "Linux":
             text = (self.units / self.unit_name(mode)).read_text()
             return [json.loads(line.split("=", 1)[1]) for line in text.splitlines() if line.startswith("Environment=")]
@@ -256,7 +298,7 @@ class DeployTests(unittest.TestCase):
                 self.assertIn("Type=exec\n", unit.read_text())
 
     def test_redeploy_does_not_restart_and_rotation_does(self):
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             with self.subTest(platform=platform):
                 host = self.host(platform=platform)
                 first = host.run()
@@ -269,7 +311,7 @@ class DeployTests(unittest.TestCase):
                 self.assertEqual(host.state()["starts"], 2)
 
     def test_legacy_credentials_migrate_without_overwriting_current_credentials(self):
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             with self.subTest(platform=platform):
                 host = self.host(platform=platform)
                 legacy = host.root / "scan-home"
@@ -299,13 +341,38 @@ class DeployTests(unittest.TestCase):
                 self.assertNotIn("-secret", json.dumps(host.state()))
 
     def test_worker_crash_during_startup_fails_deploy(self):
-        host = self.host()
-        result = host.run(mode="worker", MOCK_WORKER_CRASH="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("exited during startup", result.stderr)
+        for platform in ("Linux", "Darwin"):
+            with self.subTest(platform=platform):
+                host = self.host(platform=platform)
+                result = host.run(mode="worker", MOCK_WORKER_CRASH="1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("exited during startup", result.stderr)
+
+    def test_macos_daemon_runs_as_a_hidden_service_account(self):
+        host = self.host(platform="Darwin")
+        result = host.run(mode="worker", NICE="-5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        creates = [args for command, args in host.state()["calls"] if command == "dscl" and args[1] == "-create"]
+        self.assertIn([".", "-create", "/Users/_postdoc", "IsHidden", "1"], creates)
+        self.assertIn([".", "-create", "/Users/_postdoc", "NFSHomeDirectory", str(host.home)], creates)
+        job = host.job("worker")
+        self.assertEqual((job["Label"], job["UserName"], job["GroupName"]),
+                         ("dev.atomdrift.postdoc-worker", "_postdoc", "_postdoc"))
+        self.assertEqual(job["ProgramArguments"][0], str(host.home / "bin/postdoc"))
+        self.assertEqual(job["WorkingDirectory"], str(host.home))
+        self.assertEqual(job["Nice"], -5)
+        self.assertTrue(job["KeepAlive"])
+        self.assertTrue(job["EnvironmentVariables"]["PATH"].startswith(str(host.root / "brew/bin") + ":"))
+        self.assertTrue((host.home / "tmp").is_dir())
+        # A redeploy finds the account and changes nothing.
+        again = host.run(mode="worker", NICE="-5")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(host.state()["starts"], 1)
+        self.assertEqual(len([1 for command, args in host.state()["calls"]
+                              if command == "dscl" and args[1] == "-create"]), len(creates))
 
     def test_missing_llm_credentials_fail_before_service_changes(self):
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             for chain in ("https://llm.example/v1", "https://llm.example/v1,openrouter", "openrouter"):
                 with self.subTest(platform=platform, chain=chain):
                     host = self.host(platform=platform)
@@ -314,8 +381,7 @@ class DeployTests(unittest.TestCase):
                     result = host.run(mode="worker", LLM=chain)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("credential", result.stderr)
-                    self.assertFalse(any(command in ("install", "useradd", "pw", "service", "systemctl")
-                                         for command, _ in host.state()["calls"]))
+                    self.assertFalse(changes_service(host.state()["calls"]))
 
     def test_llm_key_must_match_an_endpoint_and_disabled_llm_needs_no_key(self):
         host = self.host()
@@ -376,7 +442,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         chain = result.stdout
         self.assertEqual(chain, "http://10.9.8.149:9000/v1,http://10.9.8.14:9000/v1,https://router.atomdrift.net/v1,https://router2.atomdrift.net/v1")
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             for mode in ("serve", "worker"):
                 with self.subTest(platform=platform, mode=mode):
                     host = self.host(platform=platform)
@@ -387,6 +453,8 @@ class DeployTests(unittest.TestCase):
                     if platform == "Linux":
                         unit = host.units / ("postdoc.service" if mode == "serve" else "postdoc-worker.service")
                         self.assertIn("SCAN_LLM=" + chain, unit.read_text())
+                    elif platform == "Darwin":
+                        self.assertIn("SCAN_LLM=" + chain, host.environment(mode))
                     else:
                         name = "postdoc" if mode == "serve" else "postdoc_worker"
                         self.assertEqual(host.state()["rcconf"][name + "_llm"], chain)
@@ -410,7 +478,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(host.state()["rcconf"]["postdoc_worker_llm"], "")
 
     def test_zero_day_feed_is_the_default_and_gets_a_private_token(self):
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             for mode in ("serve", "worker"):
                 with self.subTest(platform=platform, mode=mode):
                     host = self.host(platform=platform)
@@ -445,7 +513,7 @@ class DeployTests(unittest.TestCase):
 
     def test_rules_settings_fail_before_any_service_changes(self):
         traits = self.host().root
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             for env, message in (({}, "FEED=oss"), ({"FEED": "supporter"}, "FEED must be"),
                                  ({"TRAITS_DIR": "relative/traits"}, "absolute"),
                                  ({"TRAITS_DIR": "/nonexistent/traits"}, "not a directory"),
@@ -456,11 +524,10 @@ class DeployTests(unittest.TestCase):
                     result = host.run(mode="worker", **env)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(message, result.stderr)
-                    self.assertFalse(any(command in ("install", "useradd", "pw", "service", "systemctl")
-                                         for command, _ in host.state()["calls"]))
+                    self.assertFalse(changes_service(host.state()["calls"]))
 
     def test_oss_feed_needs_no_token_and_survives_rollout(self):
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             with self.subTest(platform=platform):
                 host = self.host(platform=platform)
                 (host.operator / ".tok/rules").unlink()
@@ -475,7 +542,7 @@ class DeployTests(unittest.TestCase):
                 self.assertEqual(host.state()["starts"], 1)
 
     def test_traits_dir_replaces_the_feed(self):
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             for mode in ("serve", "worker"):
                 with self.subTest(platform=platform, mode=mode):
                     host = self.host(platform=platform)
@@ -495,7 +562,7 @@ class DeployTests(unittest.TestCase):
 
     def test_replica_reaches_only_a_server_with_a_primary(self):
         replica = "http://ro.lan:8081,https://ro.example"
-        for platform in ("Linux", "FreeBSD"):
+        for platform in UNIX:
             with self.subTest(platform=platform):
                 host = self.host(platform=platform)
                 result = host.run(HOPPER_REPLICA=replica)

@@ -18,6 +18,7 @@ reset each host's checkout to upstream.
 | --- | --- | --- |
 | Linux | systemd | `scripts/deploy.sh` |
 | FreeBSD | rc.d + daemon(8) | `scripts/deploy-freebsd.sh` |
+| macOS | launchd | `scripts/deploy-macos.sh` |
 | Windows | NSSM | `scripts/deploy-windows.ps1` |
 
 Nothing else is supported, and the Makefile says so rather than guessing.
@@ -37,12 +38,14 @@ Workers and a server's idle worker use only `HOPPER`. `URL=` overrides
 idle work. A host's manifest records an address only when it was named, so a
 rollout follows a changed default.
 
-On Linux and FreeBSD, run `make deploy-worker` or `make deploy-server` as your
+On Linux, FreeBSD and macOS, run `make deploy-worker` or `make deploy-server` as your
 usual user. The build runs as you; installation and service management prefer
 `doas`, falling back to `sudo` when `doas` is unavailable. No wrapper is needed
 when already root. Deployment creates the `postdoc` service account and
 installs the binary in that user's `~/bin/postdoc`. The binary and its `bin`
-directory remain root-owned (`root:root` on Linux, `root:wheel` on FreeBSD).
+directory remain root-owned (`root:root` on Linux, `root:wheel` on FreeBSD
+and macOS). On macOS the account is the hidden `_postdoc` (UID/GID 400–499),
+and only `sudo` is used.
 Redeploys replace the binary by rename so a running service can be upgraded.
 On Linux, deployment repairs traversal permissions on the default shared
 `/var/lib/atomdrift` directory, which older Scan installs may leave at `0750`.
@@ -65,6 +68,15 @@ validated when postdoc starts.
 | --- | --- | --- |
 | Linux | `/var/lib/atomdrift/postdoc` | `postdoc-worker.service` or `postdoc.service` |
 | FreeBSD | `/var/db/atomdrift/postdoc` | `postdoc_worker` or `postdoc` (rc.d) |
+| macOS | `/var/db/atomdrift/postdoc` | `dev.atomdrift.postdoc-worker` or `dev.atomdrift.postdoc` (LaunchDaemon) |
+
+macOS has no cgroups, so its job has no memory ceiling beyond postdoc's own
+throttle. It logs to `/var/log/postdoc-worker.log` or `/var/log/postdoc.log`
+(readable by the `admin` group), sets `TMPDIR` to `~/tmp` in the service home
+because periodic(8) sweeps `/tmp`, and raises launchd's 256-descriptor default
+to 65536. Like FreeBSD's log, it is not rotated. Stop it with
+`sudo launchctl bootout system/dev.atomdrift.postdoc-worker`. A worker deploy
+fails if launchd restarts the job during its first five seconds.
 
 ## Runtime prerequisites
 
@@ -73,7 +85,7 @@ one of `7z`, `7za`, `7zz`, or `7zr`. These checks run before retiring Scan or
 replacing the service binary. An unavailable tool fails deployment.
 
 Linux and FreeBSD automatically install missing tools using the host package
-manager through `doas` or `sudo`. Already available tools need no package
+manager through `doas` or `sudo`; macOS uses Homebrew as the deploying user. Already available tools need no package
 operation. Linux supports apt, dnf/yum, zypper, pacman, and xbps; FreeBSD uses
 pkg. The installer tries current package names before older names and checks
 again after installation. It does not enable additional repositories or
@@ -83,9 +95,10 @@ missing tools using Scoop, winget, or another system installer first.
 
 Unix services use the explicit PATH
 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, which is also
-used for prerequisite checks. Tools installed only in the deploying user's
-home do not satisfy this check. Restart after installing tools on a running
-host: tool availability is cached by the analysis engines.
+used for prerequisite checks; on macOS Homebrew's `bin` and `sbin` come
+first. Tools installed only in the deploying user's home do not satisfy this
+check. Restart after installing tools on a running host: tool availability is
+cached by the analysis engines.
 
 Run `make test-deploy` to exercise the Unix prerequisite installer with mock
 package managers. These tests do not install software or change host services.
@@ -93,7 +106,7 @@ package managers. These tests do not install software or change host services.
 ## Third-party scanners
 
 postdoc runs ClamAV, malcontent and GuardDog on every artifact by default,
-and refuses to start without one it was asked for. Linux and FreeBSD deploys
+and refuses to start without one it was asked for. Linux, FreeBSD and macOS deploys
 install and start them after creating the service user, before the service
 starts (`scripts/deploy-scanners.sh`); `make scanners` does the same on its
 own, on macOS too. A scanner that already answers is left alone.
@@ -161,7 +174,7 @@ The 2026-10-18 audit findings are now covered by the deploy paths and tests:
 - Linux explicitly sets `LimitNOFILE=1048576` and `RUST_BACKTRACE=1`.
 
 Nonsecret deployment settings are stored as `/etc/postdoc/serve.json` or
-`worker.json` on Linux, `/usr/local/etc/postdoc/` on FreeBSD, and
+`worker.json` on Linux, `/usr/local/etc/postdoc/` on FreeBSD and macOS, and
 `deploy-serve.json` or `deploy-worker.json` in the Windows service state
 home. Rollout reads these settings before redeploying. For older installs
 without a manifest, it recovers literal flags from the installed service.
@@ -179,7 +192,7 @@ rollout is performed by the regression tests.
 regressions. When `pwsh` is installed it also runs mocked Windows deployments.
 The tests verify unchanged redeploys, token rotation, empty-token rejection,
 configuration preservation, paths with spaces, and the failed-Hopper gate.
-Native FreeBSD/Windows service-manager validation still requires those hosts.
+Native FreeBSD/macOS/Windows service-manager validation still requires those hosts.
 
 ## The binary owns its defaults
 
