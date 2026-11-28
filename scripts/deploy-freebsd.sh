@@ -19,6 +19,7 @@
 #   RULES_TOKEN_FILE  zero-day rule feed token (default ~/.tok/rules)
 #   FEED         `oss` runs the open-source feed, needing no rules token
 #   TRAITS_DIR   CLEAVE_TRAITS_DIR: a local rules tree, in place of a feed
+#   HOPPER_REPLICA  a server's `--hopper-replica`: replicas reads fall back to
 
 set -eu
 # pw, sysrc, and service live in sbin, which a deploying user's PATH may omit.

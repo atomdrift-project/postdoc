@@ -37,6 +37,8 @@ def arguments(mode, url, home):
         args += ["--token-file", home + "/.tok/scan"]
         if url:
             args += ["--hopper", url]
+            if os.environ.get("HOPPER_REPLICA"):
+                args += ["--hopper-replica", os.environ["HOPPER_REPLICA"]]
         for key, flag in (("BIND", "--bind"), ("ALLOW_CIDR", "--allow-cidr")):
             if os.environ.get(key):
                 args += [flag, os.environ[key]]
@@ -121,7 +123,7 @@ def health(token_file, bind, timeout, expect_idle="0"):
 
 
 def exports(settings):
-    for key in (*KEYS, "HOPPER", "URL"):
+    for key in (*KEYS, "HOPPER", "HOPPER_REPLICA", "URL"):
         if key in settings:
             print("export " + key + "=" + shlex.quote(str(settings[key])))
 
@@ -157,7 +159,12 @@ def main():
     elif command == "save":
         mode, url = args
         settings = {key: os.environ[key] for key in KEYS if key in os.environ}
-        settings["HOPPER" if mode == "serve" else "URL"] = url or "none"
+        # Addresses only when named, so a rollout follows a changed default.
+        named = os.environ.get("HOPPER_NAMED", "").split()
+        if "HOPPER" in named:
+            settings["HOPPER" if mode == "serve" else "URL"] = url or "none"
+        if "HOPPER_REPLICA" in named and mode == "serve":
+            settings["HOPPER_REPLICA"] = os.environ.get("HOPPER_REPLICA", "")
         print(json.dumps(settings, sort_keys=True, indent=2))
     elif command == "export":
         path = Path(args[0])

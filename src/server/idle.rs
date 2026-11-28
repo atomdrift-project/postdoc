@@ -136,11 +136,10 @@ impl Drop for BusyToken {
 
 /// Build the command for the companion worker.
 ///
-/// `hopper` is the server's `--hopper` as given. Claiming is a worker route
-/// and a replica answers those with 403, so the child picks its primary from
-/// the list itself, at its own startup (`scan::hopper::worker_endpoint`): a
-/// restarted child asks again rather than inherit a choice made when the server
-/// started.
+/// `hopper` is the server's `--hopper` as given, never its replicas: claiming
+/// is a worker route, which a replica refuses. The child picks its primary from
+/// the list itself, at its own startup (`scan::hopper::primary`): a restarted
+/// child asks again rather than inherit a choice made when the server started.
 ///
 /// `traits_dir` is the server's own `--traits-dir`, and it has to be passed
 /// explicitly: the server applies it as an in-process override

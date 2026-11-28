@@ -27,7 +27,7 @@
 #   PHASES        which of `hopper workers servers` to run    (default all)
 #   HOPPER_NODE   SSH host for Hopper (default 10.9.8.10)
 #   HOPPER_HEALTH Hopper health URL on that host (default http://127.0.0.1:8081/healthz)
-#   URL           explicit Hopper override; otherwise preserve installed settings
+#   URL           explicit Hopper override; otherwise each host's named address, else the default
 #   HOPPER_DASH   hopper's dashboard, whose /workers.json is the roster
 #                 (default http://$HOPPER_NODE:8082)
 #   MIN_FREE_GB   free disk a host must have before it is built on  (default 20)
@@ -308,8 +308,9 @@ elif [ -n "$worker_unit" ]; then
         rm -f "$saved"
         URL=${ROLLOUT_URL:-${URL:-}}
     fi
-    [ -n "${URL:-}" ] || { echo "no worker URL configured" >&2; exit 91; }
-    $mk deploy-worker URL="$URL" PULL=0
+    # Unset, not empty: an address nobody named is the Makefile's default.
+    if [ -n "${URL:-}" ]; then export URL; else unset URL; fi
+    $mk deploy-worker PULL=0
 else
     exit 91
 fi

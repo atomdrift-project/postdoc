@@ -29,15 +29,23 @@ CARGO = env -u MAKEFLAGS -u MAKELEVEL -u MFLAGS cargo
 # as a base URL verbatim, and a bare host:port fails in the HTTP client.
 # A comma-separated list is a failover chain tried in order, so put the
 # endpoint you would rather pay for last.
-LLM ?= https://llm.isotope13.ai/v1,http://10.9.8.14:8000/v1,openrouter
+LLM ?= http://10.9.8.149:9000/v1,http://10.9.8.14:9000/v1,https://router.atomdrift.net/v1,https://router2.atomdrift.net/v1
 # Unset lets postdoc pick whatever the endpoint reports it serves.
 LLM_MODEL ?=
 
-# Match Scan's server deployment: reads prefer the replica, while the idle
-# worker claims from the final (primary) address. URL= remains an override for
-# deploy-server as well as the required address for standalone workers.
-HOPPER ?= https://hops-ro.isotope13.ai,https://hops.isotope13.ai
-SERVER_HOPPER = $(if $(strip $(URL)),$(URL),$(HOPPER))
+# The primary hopper and its read-only replicas, each reached several ways in
+# preference order; postdoc uses the first that answers in its role at startup,
+# so list the most widely reachable last. Reads fall back to a replica only when
+# no primary answers. URL= overrides HOPPER; HOPPER=none disables hopper for a
+# server.
+HOPPER ?= http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.org
+HOPPER_REPLICA ?= http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.org
+HOPPER_URL = $(if $(strip $(URL)),$(URL),$(HOPPER))
+# The addresses named on the command line or in the environment rather than
+# defaulted. Only those are saved in a host's deploy manifest, so a rollout
+# follows a changed default.
+named = $(filter-out undefined default file,$(foreach v,$(1),$(origin $(v))))
+HOPPER_NAMED = $(strip $(if $(call named,URL HOPPER),HOPPER) $(if $(call named,HOPPER_REPLICA),HOPPER_REPLICA))
 
 .PHONY: all build release pgo-train quick install lint fix test test-bash-scanner install-precommit clean help
 
@@ -198,13 +206,13 @@ install-precommit:
 
 # --- Deployment --------------------------------------------------------------
 #
-# Three platforms, one contract: the deploy passes the hopper URL and installs
+# Three platforms, one contract: the deploy passes the hopper addresses and installs
 # the distinct API and hopper credentials; the binary defaults the rest. What
 # differs per platform is supervision (systemd, rc.d, NSSM) and
 # the allocator tuning FreeBSD needs in its unit because it uses libc's
 # jemalloc rather than the one linked into the binary.
 
-.PHONY: worker deploy-worker deploy-server _deploy-worker _deploy-server check-server-hopper test-deploy rollout scanners
+.PHONY: worker deploy-worker deploy-server _deploy-worker _deploy-server check-hopper test-deploy rollout scanners
 
 deploy-worker deploy-server: export POSTDOC_DEPLOY_BUILD := 1
 
@@ -225,12 +233,11 @@ test-deploy:
 ##         No service, no state directory — it reads ~/.tok/hopper directly.
 ##         LLM= turns the interpreter off; LLM=<endpoint> points it elsewhere.
 ##         SCANNERS=clamav,malcontent,guarddog (or a subset) adds those scanners.
-worker: release
-	@[ -n "$(URL)" ] || { echo "usage: make worker URL=<hopper url>"; exit 1; }
+worker: check-hopper release
 	@[ -r "$$HOME/.tok/hopper" ] || { \
 	  echo "error: no hopper token at ~/.tok/hopper; every claim would 401" >&2; exit 1; }
 	SCAN_LLM="$(LLM)" $(if $(LLM_MODEL),SCAN_LLM_MODEL="$(LLM_MODEL)",) \
-	  POSTDOC_SCANNERS="$(SCANNERS)" ./target/release/$(BINARY) worker --url "$(URL)"
+	  POSTDOC_SCANNERS="$(SCANNERS)" ./target/release/$(BINARY) worker --url "$(HOPPER_URL)"
 
 ## scanners: install and start the third-party scanners postdoc can run —
 ##           ClamAV, malcontent, GuardDog — on this host (macOS, Linux, FreeBSD).
@@ -246,24 +253,23 @@ scanners:
 # having already fetched and reset the tree to upstream.
 PULL ?= 1
 
-## deploy-worker: pull, then install and start a worker here (URL=<hopper url>)
-## deploy-server: pull, then install and start a server here
-##                (HOPPER=<read,primary> or URL=); HOPPER=none explicitly
-##                disables uploads and idle work.
+## deploy-worker: pull, then install and start a worker here
+## deploy-server: pull, then install and start a server here; HOPPER=none
+##                disables uploads, corpus lookups and idle work.
 deploy-worker deploy-server:
 	@if [ "$(PULL)" != 0 ]; then git pull --ff-only; fi
 	@$(MAKE) --no-print-directory _$@
 
-_deploy-worker: release
-	@[ -n "$(URL)" ] || { echo "usage: make deploy-worker URL=<hopper url>"; exit 1; }
-	@$(MAKE) --no-print-directory _deploy MODE=worker URL="$(URL)"
+_deploy-worker: check-hopper release
+	@[ "$(HOPPER_URL)" != none ] || { echo "error: a worker needs a hopper; HOPPER=none is for servers" >&2; exit 1; }
+	@$(MAKE) --no-print-directory _deploy MODE=worker URL="$(HOPPER_URL)" HOPPER_NAMED="$(HOPPER_NAMED)"
 
-_deploy-server: check-server-hopper release
-	@$(MAKE) --no-print-directory _deploy MODE=serve URL="$(if $(filter none,$(SERVER_HOPPER)),,$(SERVER_HOPPER))"
+_deploy-server: check-hopper release
+	@$(MAKE) --no-print-directory _deploy MODE=serve URL="$(if $(filter none,$(HOPPER_URL)),,$(HOPPER_URL))" HOPPER_NAMED="$(HOPPER_NAMED)"
 
-check-server-hopper:
-	@[ -n "$(strip $(SERVER_HOPPER))" ] || { \
-	  echo "error: no server Hopper URL; set HOPPER=<url> or HOPPER=none to disable uploads and idle work" >&2; \
+check-hopper:
+	@[ -n "$(strip $(HOPPER_URL))" ] || { \
+	  echo "error: no hopper address; set HOPPER=<url>, or HOPPER=none to deploy a server without one" >&2; \
 	  exit 1; }
 
 ## rollout: redeploy the fleet — hopper, then workers, then servers
@@ -273,6 +279,8 @@ rollout:
 
 _deploy: export LLM := $(LLM)
 _deploy: export LLM_MODEL := $(LLM_MODEL)
+_deploy: export HOPPER_REPLICA := $(HOPPER_REPLICA)
+_deploy: export HOPPER_NAMED := $(HOPPER_NAMED)
 _deploy:
 	@case "$$(uname -s)" in \
 	  Linux)   ./scripts/deploy.sh "$(MODE)" "$(URL)" "target/release/$(BINARY)" ;; \
@@ -300,10 +308,10 @@ help:
 	@echo "  test      run the test suite"
 	@echo "  test-deploy  check runtime prerequisite installation with mock package managers"
 	@echo "  install-precommit  gate commits on lint + test"
-	@echo "  worker         run a worker in the foreground (URL=<hopper url>)"
+	@echo "  worker         run a worker in the foreground (URL= overrides HOPPER)"
 	@echo "  server-benchmark / server-heap-benchmark   HTTP corpus benchmark (SERVER_BENCH_PATH=)"
 	@echo "  worker-benchmark / worker-heap-benchmark   local hopper benchmark (WORKER_BENCH_PATH=)"
-	@echo "  deploy-worker  git pull, then install + start a worker here (URL=<hopper url>; PULL=0 skips the pull)"
+	@echo "  deploy-worker  git pull, then install + start a worker here (PULL=0 skips the pull)"
 	@echo "  deploy-server  git pull, then install + start a server here (PULL=0 skips the pull)"
 	@echo "  rollout        redeploy the fleet (DRY_RUN=1 to preview)"
 	@echo "  clean     cargo clean"

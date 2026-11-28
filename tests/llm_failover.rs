@@ -358,15 +358,27 @@ fn live_endpoint(target: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "contacts the live isotope13 LLM using local credentials"]
-fn live_isotope13() -> anyhow::Result<()> {
-    live_endpoint("https://llm.isotope13.ai/v1")
+#[ignore = "contacts the live primary LAN LLM using local credentials"]
+fn live_primary() -> anyhow::Result<()> {
+    live_endpoint("http://10.9.8.149:9000/v1")
 }
 
 #[test]
-#[ignore = "contacts the live private LLM using local credentials"]
+#[ignore = "contacts the live backup LAN LLM using local credentials"]
 fn live_private_backup() -> anyhow::Result<()> {
-    live_endpoint("http://10.9.8.14:8000/v1")
+    live_endpoint("http://10.9.8.14:9000/v1")
+}
+
+#[test]
+#[ignore = "contacts the live LLM router using local credentials"]
+fn live_router() -> anyhow::Result<()> {
+    live_endpoint("https://router.atomdrift.net/v1")
+}
+
+#[test]
+#[ignore = "contacts the live backup LLM router using local credentials"]
+fn live_router2() -> anyhow::Result<()> {
+    live_endpoint("https://router2.atomdrift.net/v1")
 }
 
 #[test]
@@ -382,7 +394,7 @@ fn live_failover_to_private_backup() -> anyhow::Result<()> {
     );
     let mut env = LlmEnv::from_process()?;
     env.target = Some(format!(
-        "{},http://10.9.8.14:8000/v1,openrouter",
+        "{},http://10.9.8.14:9000/v1,https://router.atomdrift.net/v1",
         primary.url
     ));
     // Pin only the refused primary, so the real backup still discovers its model.
@@ -394,7 +406,7 @@ fn live_failover_to_private_backup() -> anyhow::Result<()> {
     // The stand-in uses a fixture credential; the real endpoints keep their own.
     config.api_key = Some("internal-test-token".to_owned());
     config.timeout = Duration::from_secs(30);
-    assert_eq!(config.fallbacks[0].base_url, "http://10.9.8.14:8000/v1");
+    assert_eq!(config.fallbacks[0].base_url, "http://10.9.8.14:9000/v1");
     let reply = chat(
         &config,
         "Follow the user's instructions.",
@@ -403,7 +415,7 @@ fn live_failover_to_private_backup() -> anyhow::Result<()> {
     )?;
     anyhow::ensure!(reply.trim() == "OK", "unexpected completion: {reply:?}");
     assert_eq!(requests.lock().unwrap().len(), 1);
-    println!("PASS forced primary failure -> http://10.9.8.14:8000/v1: reply={reply:?}");
+    println!("PASS forced primary failure -> http://10.9.8.14:9000/v1: reply={reply:?}");
     Ok(())
 }
 

@@ -34,7 +34,9 @@ param(
     # `oss` runs the open-source feed, needing no rules token.
     [string]$Feed = $env:FEED,
     # CLEAVE_TRAITS_DIR: a local rules tree, in place of a feed.
-    [string]$TraitsDir = $env:TRAITS_DIR
+    [string]$TraitsDir = $env:TRAITS_DIR,
+    # A server's `--hopper-replica`: replicas reads fall back to.
+    [string]$Replica = $env:HOPPER_REPLICA
 )
 
 $ErrorActionPreference = 'Stop'
@@ -282,6 +284,7 @@ if ($Mode -eq 'worker') {
 } else {
     $arguments += @('--token-file', $scanTokDst)
     if ($Url) { $arguments += @('--hopper', $Url) }
+    if ($Url -and $Replica) { $arguments += @('--hopper-replica', $Replica) }
     if ($env:BIND) { $arguments += @('--bind', $env:BIND) }
     if ($env:ALLOW_CIDR) { $arguments += @('--allow-cidr', $env:ALLOW_CIDR) }
     if ($env:IDLE) { $arguments += @('--idle-worker-slots', $env:IDLE) }
@@ -298,7 +301,12 @@ $configuration['LLM'] = [string]$Llm
 $configuration['LLM_MODEL'] = [string]$LlmModel
 if ($Feed) { $configuration['FEED'] = $Feed }
 if ($TraitsDir) { $configuration['TRAITS_DIR'] = $TraitsDir }
-$configuration[$(if ($Mode -eq 'serve') { 'HOPPER' } else { 'URL' })] = $(if ($Url) { $Url } else { 'none' })
+# Addresses only when named, so a rollout follows a changed default.
+$named = -split [string]$env:HOPPER_NAMED
+if ($named -contains 'HOPPER') {
+    $configuration[$(if ($Mode -eq 'serve') { 'HOPPER' } else { 'URL' })] = $(if ($Url) { $Url } else { 'none' })
+}
+if ($Mode -eq 'serve' -and $named -contains 'HOPPER_REPLICA') { $configuration['HOPPER_REPLICA'] = [string]$Replica }
 $configPath = Join-Path $StateHome "deploy-$Mode.json"
 $configText = $configuration | ConvertTo-Json
 if (-not (Test-Path $configPath) -or [IO.File]::ReadAllText($configPath) -ne $configText) { $changed = $true }

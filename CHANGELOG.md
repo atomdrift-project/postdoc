@@ -12,6 +12,12 @@ All notable changes to postdoc. Versions follow [semantic versioning](https://se
 - Breaking: deploys require the zero-day feed's token in `~/.tok/rules` (`RULES_TOKEN_FILE`); `FEED=oss` runs without one.
 - Deploy against a local rules tree with `TRAITS_DIR`.
 - Windows deploys install the rules token and name the feed, as Linux and FreeBSD do.
+- Breaking: `--hopper` names only the primary; replicas move to `--hopper-replica`, which lookups use only when the primary does not answer.
+- Pick the first hopper address that answers in its role at startup, so an unreachable LAN address costs one timeout, not one per read.
+- Deploys default to the atomdrift.org hopper and its replicas; `deploy-worker` no longer needs `URL=`.
+- Save hopper addresses in a host's manifest only when named, so a rollout follows a changed default.
+- Deploys default to the two LAN GPUs, then router.atomdrift.net and router2.atomdrift.net, for the LLM.
+- Probe an LLM endpoint that is shedding load again after 10 s, not 60 s, so a saturated GPU takes its traffic back once it drains.
 - Refuse scan's `--local` and `--offline`, which cannot apply to a server for other machines.
 - Breaking: `serve` refuses to start without a token, and every route but health demands it.
 - Breaking: `/_/health` answers one plain-text word; load and uptime moved to the stats route.

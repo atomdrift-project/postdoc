@@ -180,7 +180,7 @@ class Host:
             path.write_text(source)
         helper = self.scripts / "deploy-deps.sh"
         helper.write_text(helper.read_text().replace("SERVICE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "SERVICE_PATH=" + str(self.bin)))
-        self.env = {k: v for k, v in os.environ.items() if k not in ("HOPPER_TOKEN_FILE", "SCAN_TOKEN_FILE", "LLM_TOKEN_FILE", "TOKEN_FILE", "SCAN_LLM_KEY", "OPENROUTER_TOKEN_FILE", "RULES_TOKEN_FILE", "FEED", "TRAITS_DIR", "WORKERS", "IDLE", "BIND", "ALLOW_CIDR", "DATA_DIR", "MAX_RSS_GB")}
+        self.env = {k: v for k, v in os.environ.items() if k not in ("HOPPER_TOKEN_FILE", "SCAN_TOKEN_FILE", "LLM_TOKEN_FILE", "TOKEN_FILE", "SCAN_LLM_KEY", "OPENROUTER_TOKEN_FILE", "RULES_TOKEN_FILE", "FEED", "TRAITS_DIR", "HOPPER_REPLICA", "HOPPER_NAMED", "WORKERS", "IDLE", "BIND", "ALLOW_CIDR", "DATA_DIR", "MAX_RSS_GB")}
         self.env.update(PATH=str(self.bin), HOME=str(self.operator), MOCK_ROOT=str(self.root),
                         MOCK_PLATFORM=platform, LLM="https://llm.example/v1", LLM_MODEL="", MEMORY_MAX="1G", HEALTH_WAIT="1",
                         # Installing scanners is exercised by test-deploy-scanners.py.
@@ -375,7 +375,7 @@ class DeployTests(unittest.TestCase):
             cwd=SCRIPTS.parent, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         chain = result.stdout
-        self.assertEqual(chain, "https://llm.isotope13.ai/v1,http://10.9.8.14:8000/v1,openrouter")
+        self.assertEqual(chain, "http://10.9.8.149:9000/v1,http://10.9.8.14:9000/v1,https://router.atomdrift.net/v1,https://router2.atomdrift.net/v1")
         for platform in ("Linux", "FreeBSD"):
             for mode in ("serve", "worker"):
                 with self.subTest(platform=platform, mode=mode):
@@ -492,6 +492,38 @@ class DeployTests(unittest.TestCase):
                     self.assertFalse((host.home / ".config/atomdrift").exists())
                     saved = json.loads((host.config / (mode + ".json")).read_text())
                     self.assertEqual(saved["TRAITS_DIR"], str(traits))
+
+    def test_replica_reaches_only_a_server_with_a_primary(self):
+        replica = "http://ro.lan:8081,https://ro.example"
+        for platform in ("Linux", "FreeBSD"):
+            with self.subTest(platform=platform):
+                host = self.host(platform=platform)
+                result = host.run(HOPPER_REPLICA=replica)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(["--hopper-replica", replica], host.pairs("serve"))
+                result = host.run(mode="worker", HOPPER_REPLICA=replica)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("--hopper-replica", host.argv("worker"))
+        host = self.host()
+        result = host.run(url="", HOPPER_REPLICA=replica)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--hopper-replica", host.argv("serve"), "a replica is no corpus without a primary")
+
+    def test_only_named_addresses_are_saved(self):
+        replica = "https://ro.example"
+        for mode, key in (("serve", "HOPPER"), ("worker", "URL")):
+            with self.subTest(mode=mode):
+                host = self.host()
+                result = host.run(mode=mode, HOPPER_REPLICA=replica)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = json.loads((host.config / (mode + ".json")).read_text())
+                self.assertNotIn(key, saved)
+                self.assertNotIn("HOPPER_REPLICA", saved)
+                result = host.run(mode=mode, HOPPER_REPLICA=replica, HOPPER_NAMED="HOPPER HOPPER_REPLICA")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = json.loads((host.config / (mode + ".json")).read_text())
+                self.assertEqual(saved[key], "https://hopper.example")
+                self.assertEqual(saved.get("HOPPER_REPLICA"), replica if mode == "serve" else None)
 
     def test_rollout_drops_the_retired_enriched_setting(self):
         host = self.host()

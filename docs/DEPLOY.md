@@ -1,10 +1,9 @@
 # Deploying postdoc
 
 ```sh
-make deploy-worker URL=https://hopper.example   # this host
-make deploy-server                              # this host, default Hopper pair
-make deploy-server URL=https://hopper.example   # override the Hopper pair
-make deploy-server HOPPER=none                  # explicitly disable Hopper
+make deploy-worker                              # this host
+make deploy-server                              # this host
+make deploy-server HOPPER=none                  # a server without Hopper
 make rollout                                    # the fleet
 ```
 
@@ -23,13 +22,20 @@ reset each host's checkout to upstream.
 
 Nothing else is supported, and the Makefile says so rather than guessing.
 
-Server deployment preserves Scan's default Hopper pair:
-`https://hops-ro.isotope13.ai,https://hops.isotope13.ai`. Reads prefer the
-replica; the companion idle worker claims from the primary. `HOPPER=` is an
-error; `HOPPER=none` explicitly disables Hopper uploads, corpus lookups, and
-idle work. A nonempty `URL=` overrides `HOPPER` for server deployments.
-Without a Hopper URL, a server cannot poll for idle work even when its token
-is installed. Standalone worker deployments still require `URL=`.
+### Hopper
+
+| Setting          | Default                                                                                 | Used for |
+|------------------|-----------------------------------------------------------------------------------------|----------|
+| `HOPPER`         | `http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.org`               | every write; every read first |
+| `HOPPER_REPLICA` | `http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.org`        | a server's reads, when no primary answers |
+
+Each list names one hopper several ways; at startup postdoc uses the first
+address that answers in its role, and skips one that says it is the other.
+When none answers, the last is used, so list the most widely reachable last.
+Workers and a server's idle worker use only `HOPPER`. `URL=` overrides
+`HOPPER`; `HOPPER=none` deploys a server without uploads, corpus lookups or
+idle work. A host's manifest records an address only when it was named, so a
+rollout follows a changed default.
 
 On Linux and FreeBSD, run `make deploy-worker` or `make deploy-server` as your
 usual user. The build runs as you; installation and service management prefer
@@ -159,8 +165,8 @@ Nonsecret deployment settings are stored as `/etc/postdoc/serve.json` or
 `deploy-serve.json` or `deploy-worker.json` in the Windows service state
 home. Rollout reads these settings before redeploying. For older installs
 without a manifest, it recovers literal flags from the installed service.
-A server without `--hopper` is preserved as `HOPPER=none`; an explicit
-rollout `URL=` overrides the saved Hopper selection.
+A named address, `HOPPER=none` included, is preserved; an explicit rollout
+`URL=` overrides it.
 
 Rollout's Hopper phase now connects to `HOPPER_NODE` (default `10.9.8.10`),
 updates `$HOME/hopper`, runs `make deploy`, and checks
@@ -184,7 +190,7 @@ transition.
 
 ```
 worker   worker --feed zero-day --url <hopper>   # reads <state>/.tok/hopper
-serve    serve --feed zero-day --token-file <state>/.tok/scan [--hopper <hopper>]
+serve    serve --feed zero-day --token-file <state>/.tok/scan [--hopper <hopper> [--hopper-replica <replica>]]
 ```
 
 Everything else — slot count, memory ceiling, nice value, bind address, body
@@ -253,12 +259,14 @@ of `--llm` — is never passed. Only supervision differs, because systemd, rc.d
 and NSSM are different things.
 
 The deployment default is
-`LLM=https://llm.isotope13.ai/v1,http://10.9.8.14:8000/v1,openrouter`.
-Each request tries isotope13 first, the private endpoint second, and OpenRouter
-last. `LLM=` disables the pass; `LLM=<chain>` overrides the endpoints.
-The first two endpoints use `~/.tok/llm`; OpenRouter uses its separate
-`~/.tok/openrouter` token. Both files are installed for the service when present.
-Without an OpenRouter token, that endpoint is dropped from the chain.
+`LLM=http://10.9.8.149:9000/v1,http://10.9.8.14:9000/v1,https://router.atomdrift.net/v1,https://router2.atomdrift.net/v1`:
+the two LAN GPUs, then the two routers. `LLM=` disables the pass; `LLM=<chain>`
+overrides the endpoints. Every request tries the chain in order. An endpoint
+that fails three times in a row is skipped: for 60 s when it is down, for 10 s
+when it is shedding load (408, 429, 503, or a timeout after connecting), so a
+saturated GPU takes its traffic back once it drains. These endpoints use
+`~/.tok/llm`; an `openrouter` entry uses `~/.tok/openrouter`. Both files are
+installed for the service when present.
 
 `cargo test --locked --test llm_failover` exercises model discovery,
 authentication, and ordered failover against local HTTP servers. To test each

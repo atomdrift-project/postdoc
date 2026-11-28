@@ -39,7 +39,7 @@ if cmd=='git':
     sys.exit(0)
 if cmd=='make':
     with (root/(host+'.calls')).open('a') as output:
-        output.write(json.dumps({'cwd':os.getcwd(),'args':args,'HOPPER':os.environ.get('HOPPER'),'IDLE':os.environ.get('IDLE'),'BIND':os.environ.get('BIND')})+'\n')
+        output.write(json.dumps({'cwd':os.getcwd(),'args':args,'HOPPER':os.environ.get('HOPPER'),'URL':os.environ.get('URL'),'IDLE':os.environ.get('IDLE'),'BIND':os.environ.get('BIND')})+'\n')
     if host=='queue' and os.environ.get('FAIL_QUEUE'): sys.exit(1)
     print('No changes; leaving service running'); sys.exit(0)
 if cmd=='curl':
@@ -66,7 +66,7 @@ def seen(ago):
 
 class RolloutTests(unittest.TestCase):
     def exercise(self, fail=False, override="", hosts="worker server-idle",
-                 phases="hopper workers servers", **extra):
+                 phases="hopper workers servers", worker=None, **extra):
         with tempfile.TemporaryDirectory(prefix="postdoc-rollout-test-") as temporary:
             root = Path(temporary)
             commands = root / "bin"
@@ -86,7 +86,7 @@ class RolloutTests(unittest.TestCase):
             configs = root / "config"
             configs.mkdir()
             (configs / "serve.json").write_text(json.dumps(dict(HOPPER="none", IDLE="0", BIND="127.0.0.1:50555")))
-            (configs / "worker.json").write_text(json.dumps(dict(URL="https://custom-worker.example")))
+            (configs / "worker.json").write_text(json.dumps(worker if worker is not None else dict(URL="https://custom-worker.example")))
             script = root / "rollout.sh"
             source = (SCRIPTS / "rollout.sh").read_text()
             source = source.replace("/etc/systemd/system", str(units)).replace("/etc/postdoc", str(configs))
@@ -112,10 +112,15 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(calls["server"][0]["HOPPER"], "none")
         self.assertEqual(calls["server"][0]["IDLE"], "0")
         self.assertEqual(calls["server"][0]["BIND"], "127.0.0.1:50555")
-        self.assertIn("URL=https://custom-worker.example", calls["worker"][0]["args"])
+        self.assertEqual(calls["worker"][0]["URL"], "https://custom-worker.example")
         # The tree is already reset to upstream; a pull on top could only fail.
         self.assertEqual(calls["server"][0]["args"], ["deploy-server", "PULL=0"])
-        self.assertIn("PULL=0", calls["worker"][0]["args"])
+        self.assertEqual(calls["worker"][0]["args"], ["deploy-worker", "PULL=0"])
+
+    def test_a_worker_with_no_named_address_takes_the_default(self):
+        result, calls = self.exercise(worker={})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIsNone(calls["worker"][0]["URL"])
 
     def test_hopper_failure_blocks_every_analysis_host(self):
         result, calls = self.exercise(fail=True)
@@ -127,7 +132,7 @@ class RolloutTests(unittest.TestCase):
         result, calls = self.exercise(override=address)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(calls["server"][0]["HOPPER"], address)
-        self.assertIn("URL=" + address, calls["worker"][0]["args"])
+        self.assertEqual(calls["worker"][0]["URL"], address)
 
     def test_live_roster_is_the_dashboards_worker_list(self):
         day = datetime.timedelta(days=1)

@@ -21,7 +21,8 @@ The defaults are deliberate. Override them only when you have a reason.
 | `--max-rss-gb`   | `0` (auto)         | RSS ceiling. `0` reads the cgroup signal. `-1` disables.   |
 | `--allow-cidr`   | none               | Extra CIDR networks allowed beyond loopback.               |
 | `--token-file`   | none               | File holding the required bearer token. See below.         |
-| `--hopper`       | none               | Hopper base URL. Every analyzed result is renewed on its `/v1/work/result`. Needs a hopper token; see below. |
+| `--hopper`       | none               | The primary hopper's address(es), in preference order; the first that answers as the primary at startup is used. Every analyzed result is renewed on its `/v1/work/result`. Needs a hopper token; see below. |
+| `--hopper-replica` | none             | Replica address(es), chosen the same way. Lookups fall back to it only when the primary does not answer. |
 | `--idle-worker-slots` | on when `--hopper` is set | Runs a companion `postdoc worker` process that claims hopper queue work, frozen by the kernel for the whole of every analysis request except promoter's (by `Atomdrift-Origin`, else User-Agent), which is background work. Any non-zero value enables it; `0` disables. |
 
 Environment variables read at startup:
@@ -207,10 +208,10 @@ What is known about an artifact, as a decision. Never analyzes.
     GET /v1/lookup?purl=<p>&false_positive_budget=25
 
 Answers from this worker's own index first. On a miss it defers to the
-corpus — hopper's `/v1/lookup`, read from `--hopper-read` and falling
-back to `--hopper` — so one question gets one answer and a caller need
-not know two services exist. With neither configured it answers from
-the local index alone.
+corpus — hopper's `/v1/lookup` on `--hopper`, falling back to
+`--hopper-replica` only when the primary does not answer — so one question
+gets one answer and a caller need not know two services exist. Without
+`--hopper` it answers from the local index alone.
 
     {
       "decision": "block",

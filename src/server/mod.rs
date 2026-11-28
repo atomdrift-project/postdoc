@@ -103,9 +103,12 @@ pub(crate) struct ServerConfig {
     /// upload server driving outbound fetches is an SSRF-shaped exposure, so
     /// turning it on is an explicit operator decision.
     pub(crate) fetch: scan::fetch::FetchPolicy,
-    /// Hopper API root(s). Enables result renewal, corpus deferral, and the
-    /// companion idle worker.
+    /// The primary hopper's address list. Enables result renewal, corpus
+    /// deferral, and the companion idle worker.
     pub(crate) hopper: Option<String>,
+    /// Replica address list corpus reads fall back to when the primary does
+    /// not answer.
+    pub(crate) hopper_replica: Option<String>,
     /// Passwords to try against encrypted archives.
     pub(crate) zip_passwords: scan::ArchivePasswords,
     /// Class-aware admission (`SCAN_SLOT_LANES=1`): payloads at or below this
@@ -137,6 +140,7 @@ impl Default for ServerConfig {
             interpret: None,
             fetch: scan::fetch::FetchPolicy::default(),
             hopper: None,
+            hopper_replica: None,
             zip_passwords: scan::ArchivePasswords::default(),
             slot_lanes: None,
             scanners: Arc::default(),
@@ -161,9 +165,17 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// The hopper root, or `None` when none is set or it is blank.
+    /// The primary hopper's address list, or `None` when none is set or it is
+    /// blank.
     fn hopper(&self) -> Option<&str> {
         self.hopper.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    /// The replica address list, or `None` when none is set or it is blank.
+    fn hopper_replica(&self) -> Option<&str> {
+        self.hopper_replica
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -187,9 +199,11 @@ pub(crate) struct Startup {
     pub(crate) allow_cidr: Option<String>,
     /// File holding the bearer token every route but `/_/health` requires.
     pub(crate) token_file: PathBuf,
-    /// Hopper API root. Enables result renewal, corpus deferral, and the
-    /// companion idle worker.
+    /// The primary hopper's address list. Enables result renewal, corpus
+    /// deferral, and the companion idle worker.
     pub(crate) hopper: Option<String>,
+    /// Replica address list corpus reads fall back to.
+    pub(crate) hopper_replica: Option<String>,
     /// Slots for the companion idle worker. `None` takes half the request
     /// slots; ignored without `hopper`, since there would be nothing to claim.
     pub(crate) idle_worker_slots: Option<usize>,
@@ -249,6 +263,7 @@ impl Startup {
         );
 
         let hopper = self.hopper.filter(|s| !s.trim().is_empty());
+        let hopper_replica = self.hopper_replica.filter(|s| !s.trim().is_empty());
         // Half the request slots for background work. Disabled without
         // hopper: nothing to claim.
         let idle_worker_slots = match (hopper.as_deref(), self.idle_worker_slots) {
@@ -273,6 +288,7 @@ impl Startup {
             interpret: rules.interpret,
             fetch: rules.fetch,
             hopper,
+            hopper_replica,
             zip_passwords: rules.zip_passwords,
             slot_lanes: (std::env::var("SCAN_SLOT_LANES").as_deref() == Ok("1")).then(|| {
                 std::env::var("SCAN_SMALL_JOB_MB")
@@ -1318,7 +1334,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
             None
         }
     };
-    let corpus = corpus::Corpus::new(config.hopper());
+    let corpus = corpus::Corpus::new(config.hopper(), config.hopper_replica());
     match &corpus {
         Some(c) => tracing::info!(addresses = %c.addresses(), "lookups defer to the corpus"),
         // Not a warning: a worker with no corpus behind it answers from its

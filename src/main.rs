@@ -217,9 +217,9 @@ enum Command {
         /// `$HOPPER_TOKEN`); without it hopper rejects the poll with 401.
         ///
         /// Accepts the comma list `serve --hopper` takes, so one deploy
-        /// variable can feed both, but a worker uses one address: the first
-        /// that says it is the primary, asked once at startup. A replica
-        /// refuses worker routes outright, so it is skipped.
+        /// variable feeds both: the primary reached several ways, in
+        /// preference order. The first that answers as the primary at startup
+        /// is used.
         #[arg(long, env = "SCAN_HOPPER")]
         url: String,
 
@@ -258,10 +258,17 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         token_file: PathBuf,
 
-        /// Hopper API root. Enables result renewal, corpus deferral for
-        /// unknown lookups, and the companion idle worker.
+        /// The primary hopper, reached several ways in preference order: the
+        /// first that answers as the primary at startup is used. Enables
+        /// result renewal, corpus deferral for unknown lookups, and the
+        /// companion idle worker.
         #[arg(long, value_name = "URL", env = "SCAN_HOPPER")]
         hopper: Option<String>,
+
+        /// Hopper replicas lookups fall back to when the primary does not
+        /// answer, in preference order. Never asked first: a replica lags.
+        #[arg(long, value_name = "URL", env = "SCAN_HOPPER_REPLICA")]
+        hopper_replica: Option<String>,
 
         /// Slots for the companion idle worker. Defaults to half the request
         /// slots; ignored without `--hopper`.
@@ -494,9 +501,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // worker and an atomscan worker start on identical footing — the
             // same model bundle, operating point, slot count, memory ceiling
             // and validation gate.
-            // A replica refuses worker routes, so only a primary address of a
-            // comma list is usable; this picks the first that answers as one.
-            let Some(hopper_url) = scan::hopper::worker_endpoint(&url) else {
+            let Some(hopper_url) = scan::hopper::primary(&url) else {
                 anyhow::bail!("--url names no hopper address");
             };
             let config = worker::Startup {
@@ -538,6 +543,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             allow_cidr,
             token_file,
             hopper,
+            hopper_replica,
             idle_worker_slots,
             analysis_timeout,
         } => {
@@ -553,6 +559,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 allow_cidr,
                 token_file,
                 hopper,
+                hopper_replica,
                 idle_worker_slots,
                 analysis_timeout_secs: analysis_timeout,
                 scanners: cli.daemon.scanners()?,
