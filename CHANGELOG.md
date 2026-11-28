@@ -2,23 +2,41 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.9.7 (2026-11-28)
+
+### Features
+
+- Breaking: analyze with the zero-day feed by default; a host without its token refuses to start.
+- Sign in with `postdoc login`, or supply a token through SCAN_TOKEN, for the paid feeds.
+- Breaking: deploys demand a zero-day token in ~/.tok/rules; `FEED=oss` or TRAITS_DIR runs without one.
+- Breaking: `--hopper` names only the primary; replicas move to --hopper-replica and answer only when it will not.
+- Use the first hopper address that answers at startup, so a dead LAN address costs one timeout, not thousands.
+- Deploys default to the atomdrift.org hopper and replicas, and to the LAN GPUs before the public LLM routers.
+- Deploy against a local rules tree with `TRAITS_DIR`, instead of a feed.
+- File uploads in hopper under the caller's `Atomdrift-Origin`, not under whichever relay happened to carry them.
+- Export per-phase analysis durations as OTLP histograms, so a slow phase shows up without reading logs.
+- Deploys pull upstream before installing anything; `PULL=0` skips it.
+
+### Fixes
+
+- Abort the oldest analysis when RSS stays over the cap, instead of killing sixty healthy requests alongside it.
+- Log the archive member and rule every analysis was chewing on when memory ran out.
+- Refuse scan's `--local` and --offline, which mean nothing to a server for other machines.
+- Windows deploys install the rules token and name the feed, as Linux and FreeBSD always did.
+- Windows redeploys replace the binary reliably, rather than tripping over the one already installed.
+- Record hopper addresses in a host's manifest only when named, so a rollout follows a changed default.
+
+### Optimizations
+
+- Promoter's background uploads no longer freeze the idle worker, which now drains the queue beside them.
+- Re-probe a load-shedding LLM endpoint after 10 s, not 60 s, so a drained GPU gets traffic back.
+
 ## 0.9.6 (unreleased)
 
 ### Features
 
 - Follow references two levels deep by default, since a shallow answer gets cached for every host that asks.
-- Breaking: analyze with the zero-day feed unless `--feed` names another; a host without a token stops at startup.
-- Sign in with `postdoc login`, or supply `SCAN_TOKEN`; `--feed` takes auto, zero-day, supporter or oss.
-- Breaking: deploys require the zero-day feed's token in `~/.tok/rules` (`RULES_TOKEN_FILE`); `FEED=oss` runs without one.
-- Deploy against a local rules tree with `TRAITS_DIR`.
-- Windows deploys install the rules token and name the feed, as Linux and FreeBSD do.
-- Breaking: `--hopper` names only the primary; replicas move to `--hopper-replica`, which lookups use only when the primary does not answer.
-- Pick the first hopper address that answers in its role at startup, so an unreachable LAN address costs one timeout, not one per read.
-- Deploys default to the atomdrift.org hopper and its replicas; `deploy-worker` no longer needs `URL=`.
-- Save hopper addresses in a host's manifest only when named, so a rollout follows a changed default.
-- Deploys default to the two LAN GPUs, then router.atomdrift.net and router2.atomdrift.net, for the LLM.
-- Probe an LLM endpoint that is shedding load again after 10 s, not 60 s, so a saturated GPU takes its traffic back once it drains.
-- Refuse scan's `--local` and `--offline`, which cannot apply to a server for other machines.
+- Accept scan's renamed `--uplink` flag, and refuse its always mode, which means nothing here.
 - Breaking: `serve` refuses to start without a token, and every route but health demands it.
 - Breaking: `/_/health` answers one plain-text word; load and uptime moved to the stats route.
 - Breaking: remove five diagnostic routes nobody called; metrics still ship over OTLP.
