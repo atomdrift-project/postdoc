@@ -23,6 +23,7 @@ $global:LASTEXITCODE=0
 '@
 [IO.File]::WriteAllText("$fixture/mockbin/nssm.ps1", $mock)
 function global:icacls.exe { $global:LASTEXITCODE=0 }
+function global:sc.exe { Add-Content "$fixture/sc.log" ($args -join ' '); $global:LASTEXITCODE=0 }
 function global:Get-Command { param($Name,$CommandType,$ErrorAction); return [pscustomobject]@{Source="$fixture/mockbin/nssm.ps1"} }
 function global:Get-Service { param($Name,$ErrorAction); $s=Get-Content $env:WINDOWS_DEPLOY_TEST_STATE -Raw | ConvertFrom-Json; if ($Name -eq 'postdoc-worker' -and $s.exists) { return [pscustomobject]@{Status=$(if($s.running){'Running'}else{'Stopped'})} } }
 function global:Start-Sleep { param($Seconds) }
@@ -34,6 +35,8 @@ $deployArgs=@{Mode='worker';Url='https://hopper.example';TokenFile="$fixture/tok
 & "$fixture/scripts/deploy-windows.ps1" @deployArgs
 $s=Get-Content $env:WINDOWS_DEPLOY_TEST_STATE -Raw | ConvertFrom-Json
 if($s.starts -ne 1){throw "Unchanged redeploy restarted service: $($s.starts)"}
+$recovery=@(Get-Content "$fixture/sc.log" | Where-Object { $_ -match '^failure postdoc-worker reset= 86400 actions= restart/' })
+if($recovery.Count -ne 2){throw "SCM recovery actions not set on every deploy: $($recovery.Count)"}
 $environmentCall=@($s.calls | Where-Object { $_[0] -eq 'set' -and $_[2] -eq 'AppEnvironmentExtra' })[0]
 if($environmentCall -notcontains 'SCAN_LLM=https://llm.example/v1'){throw 'LLM environment missing'}
 if($environmentCall -notcontains 'SCAN_LLM_MODEL=test/model'){throw 'LLM model missing'}

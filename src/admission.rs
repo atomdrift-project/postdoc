@@ -96,9 +96,11 @@ const REPOLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Host available memory the gate refuses to eat into: 1/16 of RAM (6.25%),
 /// at least 1 GiB — 2 GiB on a 32 GiB host, 8 GiB on 128 GiB.
 ///
-/// The floor guards against the kernel's reclaim/paging storm, not against
-/// allocation failure (Windows fails allocations on the commit limit, which
-/// the pagefile backs; Linux overcommits). Windows starts trimming working
+/// The floor guards against the kernel's reclaim/paging storm and, on Windows,
+/// against allocation failure: Windows fails allocations at the commit limit
+/// (RAM plus pagefile) rather than when RAM runs out, so its available figure
+/// is the smaller of free physical memory and commit headroom (Linux
+/// overcommits, so there it is physical only). Windows starts trimming working
 /// sets and paging hard below roughly 1 GiB available, and `ullAvailPhys` /
 /// `MemAvailable` both count reclaimable cache as available, so 1 GiB of
 /// headroom above that threshold is the real margin. An earlier 10% floor

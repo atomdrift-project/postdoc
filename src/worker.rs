@@ -3271,6 +3271,7 @@ impl SummaryTicker {
         let ledger = &shared.hopper.llm_inputs;
         tracing::info!(
             rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss / MIB),
+            commit_mb = cleave::memory_tracker::current_commit().map(|c| c / MIB),
             jemalloc_allocated_mb = heap.map(|stats| stats.0 / MIB),
             jemalloc_active_mb = heap.map(|stats| stats.1 / MIB),
             jemalloc_resident_mb = heap.map(|stats| stats.2 / MIB),
@@ -4328,6 +4329,7 @@ async fn run_job(
                     .saturating_sub(shared.blocking_finished.load(Ordering::Relaxed)),
                 started_total = started,
                 rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss / MIB),
+                commit_mb = cleave::memory_tracker::current_commit().map(|c| c / MIB),
                 "analysis starting on worker thread",
             );
             // Record this analysis as in flight so the SIGABRT handler can name
@@ -4399,6 +4401,7 @@ async fn run_job(
                     .saturating_sub(finished),
                 finished_total = finished,
                 rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss / MIB),
+                commit_mb = cleave::memory_tracker::current_commit().map(|c| c / MIB),
                 elapsed_ms = scan::duration_ms(start.elapsed()),
                 phases = %phase.timeline(),
                 "analysis complete on worker thread",
@@ -4584,6 +4587,7 @@ impl SlowPhase {
                 file,
                 phase,
                 rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss / MIB),
+                commit_mb = cleave::memory_tracker::current_commit().map(|c| c / MIB),
                 elapsed_ms = scan::duration_ms(in_phase),
                 pid = std::process::id(),
                 "very slow phase; send `kill -USR1 <pid>` for an all-thread backtrace",
@@ -4596,6 +4600,7 @@ impl SlowPhase {
                 file,
                 phase,
                 rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss / MIB),
+                commit_mb = cleave::memory_tracker::current_commit().map(|c| c / MIB),
                 elapsed_ms = scan::duration_ms(in_phase),
                 "slow phase",
             );

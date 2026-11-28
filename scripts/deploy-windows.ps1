@@ -399,6 +399,14 @@ Log "Starting $ServiceName"
 Start-ServiceChecked
 }
 
+# NSSM restarts the app, but nothing restarts NSSM: when the service process
+# itself dies (commit-limit exhaustion takes nssm.exe down with postdoc), the
+# SCM logs 7034 and leaves the service Stopped. SCM recovery actions cover
+# that. Applied on every deploy, including no-change ones, so hosts installed
+# before this setting existed pick it up. Counters reset after a day.
+& sc.exe failure $ServiceName reset= 86400 actions= restart/10000/restart/10000/restart/60000 | Out-Null
+if ($LASTEXITCODE -ne 0) { Die "could not set recovery actions for $ServiceName" }
+
 # A service that starts and then dies still reports "started", and NSSM turns a
 # crash loop into Paused, so watch it through a grace period (this also covers
 # the no-change path) rather than trusting the instant after `start`.
