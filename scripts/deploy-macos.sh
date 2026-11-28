@@ -73,6 +73,7 @@ account_home=$(dscl . -read "/Users/$SERVICE_USER" NFSHomeDirectory 2>/dev/null 
 [ -z "$account_home" ] || STATE_HOME=$account_home
 BIN_PATH=$STATE_HOME/bin/$BINARY
 . "$(dirname "$0")/deploy-common.sh"
+SERVICE_CONFIG_HOME="$STATE_HOME/Library/Application Support"
 # Homebrew's prefix is /opt/homebrew on Apple silicon, outside the default
 # PATH; the service finds the runtime tools and scanners there.
 BREW_PREFIX=$(brew --prefix 2>/dev/null || true)
@@ -118,7 +119,7 @@ if ! dscl . -read "/Users/$SERVICE_USER" >/dev/null 2>&1; then
     $SUDO dscl . -create "/Users/$SERVICE_USER" IsHidden 1
 fi
 $SUDO install -d -m0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME"
-$SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME/.tok" "$STATE_HOME/tmp"
+$SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME/.tok" "$STATE_HOME/tmp" "$STATE_HOME/Library"
 
 # The scanners postdoc checks at startup, installed and running before it is.
 # Homebrew refuses root, so they install as the deploying user.

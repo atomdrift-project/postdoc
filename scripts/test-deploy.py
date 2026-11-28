@@ -233,6 +233,10 @@ class Host:
             return "dev.atomdrift.postdoc.plist" if mode == "serve" else "dev.atomdrift.postdoc-worker.plist"
         return "postdoc" if mode == "serve" else "postdoc_worker"
 
+    def rules_dir(self):
+        """Where cleave's dirs::config_dir() puts the rules token in the service home."""
+        return self.home / ("Library/Application Support" if self.platform == "Darwin" else ".config") / "atomdrift"
+
     def job(self, mode):
         """The launchd job a macOS deploy installed."""
         return plistlib.loads((self.units / self.unit_name(mode)).read_bytes())
@@ -487,7 +491,7 @@ class DeployTests(unittest.TestCase):
                     self.assertEqual(first.returncode, 0, first.stderr)
                     self.assertNotIn("FEED", json.loads((host.config / (mode + ".json")).read_text()))
                     self.assertIn(["--feed", "zero-day"], host.pairs(mode))
-                    installed = host.home / ".config/atomdrift/isotope13-api.json"
+                    installed = host.rules_dir() / "isotope13-api.json"
                     self.assertEqual(json.loads(installed.read_text()), {"token": "rules token"})
                     self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
                     source.write_text("rotated rules secret\n")
@@ -508,7 +512,7 @@ class DeployTests(unittest.TestCase):
         token.write_text("custom rules secret\n")
         result = host.run(RULES_TOKEN_FILE=str(token))
         self.assertEqual(result.returncode, 0, result.stderr)
-        installed = host.home / ".config/atomdrift/isotope13-api.json"
+        installed = host.rules_dir() / "isotope13-api.json"
         self.assertEqual(json.loads(installed.read_text()), {"token": "custom rules secret"})
 
     def test_rules_settings_fail_before_any_service_changes(self):
@@ -534,7 +538,7 @@ class DeployTests(unittest.TestCase):
                 result = host.run(FEED="oss")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(["--feed", "oss"], host.pairs("serve"))
-                self.assertFalse((host.home / ".config/atomdrift").exists())
+                self.assertFalse(host.rules_dir().exists())
                 saved = json.loads((host.config / "serve.json").read_text())
                 self.assertEqual(saved["FEED"], "oss")
                 again = host.run(FEED=saved["FEED"])
@@ -556,7 +560,7 @@ class DeployTests(unittest.TestCase):
                     if platform == "Linux":
                         unit = (host.units / host.unit_name(mode)).read_text()
                         self.assertIn("BindReadOnlyPaths=" + json.dumps(str(traits)) + "\n", unit)
-                    self.assertFalse((host.home / ".config/atomdrift").exists())
+                    self.assertFalse(host.rules_dir().exists())
                     saved = json.loads((host.config / (mode + ".json")).read_text())
                     self.assertEqual(saved["TRAITS_DIR"], str(traits))
 

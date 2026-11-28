@@ -13,6 +13,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Where the service's rules token lives: dirs::config_dir() under its home,
+# which cleave reads. deploy-macos.sh points it at ~/Library/Application Support.
+SERVICE_CONFIG_HOME=$STATE_HOME/.config
+
 token_present() { [ -r "$1" ] && grep -q '[^[:space:]]' "$1"; }
 check_token() {
     # A supplied blank credential is an error, never a request to remove auth.
@@ -106,7 +110,7 @@ prepare_credentials() {
     # zero-day feed, whose token is required. An installed token serves when
     # the source is absent.
     RULES_TOKEN_FILE=${RULES_TOKEN_FILE:-$HOME/.tok/rules}
-    RULES_INSTALLED=$STATE_HOME/.config/atomdrift/isotope13-api.json
+    RULES_INSTALLED=$SERVICE_CONFIG_HOME/atomdrift/isotope13-api.json
     if [ -n "${TRAITS_DIR:-}" ]; then
         [ -z "${FEED:-}" ] || die "set FEED or TRAITS_DIR, not both"
         case "$TRAITS_DIR" in /*) ;; *) die "TRAITS_DIR must be an absolute path" ;; esac
@@ -134,7 +138,7 @@ install_credentials() {
 token = next(line.strip() for line in open(sys.argv[1]) if line.strip())
 print(json.dumps({"token": token}))' "$RULES_TOKEN_FILE" > "$DEPLOY_TMP/isotope13-api.json") \
             || die "could not read $RULES_TOKEN_FILE"
-        $SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME/.config" "$STATE_HOME/.config/atomdrift"
+        $SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$SERVICE_CONFIG_HOME" "$SERVICE_CONFIG_HOME/atomdrift"
         install_changed "$DEPLOY_TMP/isotope13-api.json" "$RULES_INSTALLED" 0600 "$SERVICE_USER" "$SERVICE_USER"
     fi
 }
