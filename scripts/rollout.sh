@@ -18,6 +18,12 @@
 # so a deploy run by hand stands scan down too. A scan service that will not
 # stop fails the host's deploy, and the summary below shows it as FAILED.
 #
+# Credentials go out with the code. Each token named in TOKENS is copied from
+# this machine's ~/.tok into the deploying user's ~/.tok on every postdoc host,
+# just before its deploy, which installs it for the service and restarts it if
+# it changed. A rotated token is then one rollout away from the whole fleet.
+# The token travels inside the ssh session's stdin, never on a command line.
+#
 # Env:
 #   DAYS          how far back a check-in still counts        (default 7)
 #   BATCH         workers deployed concurrently, 0 for all    (default 0)
@@ -31,6 +37,8 @@
 #   HOPPER_DASH   hopper's dashboard, whose /workers.json is the roster
 #                 (default http://$HOPPER_NODE:8082)
 #   MIN_FREE_GB   free disk a host must have before it is built on  (default 20)
+#   TOKENS        ~/.tok files pushed to each postdoc host, empty for none
+#                 (default "rules llm"; a name with no local file is skipped)
 #   TIMEOUT       seconds before a wedged deploy is cut loose (default 1800)
 #   HEALTH_ADDR   where a server answers /_/health   (default 127.0.0.1:49999)
 #   HEALTH_WAIT   seconds a server may take to come back      (default 300)
@@ -56,6 +64,7 @@ HEALTH_ADDR="${HEALTH_ADDR:-}"
 HEALTH_WAIT="${HEALTH_WAIT:-300}"
 HEALTH_UPTIME="${HEALTH_UPTIME:-600}"
 MIN_FREE_GB="${MIN_FREE_GB:-20}"
+TOKENS="${TOKENS-rules llm}"
 
 log()  { printf '==> %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
@@ -84,6 +93,23 @@ SSH_OPTS="-o ControlMaster=auto -o ControlPath=$ctl/%C -o ControlPersist=900 \
 
 # Reaches a remote shell's arithmetic, so it is digits or nothing.
 case "$MIN_FREE_GB" in ''|*[!0-9]*) die "MIN_FREE_GB must be a whole number of gigabytes, not '$MIN_FREE_GB'" ;; esac
+
+# Settle which tokens go out before any host is touched. A name becomes a file
+# name on every host, so it is a plain word. A blank file is refused rather than
+# pushed: deploy treats a blank credential as an error, and the fleet would fail
+# one host at a time for it.
+refresh=""
+for name in $TOKENS; do
+    case "$name" in *[!A-Za-z0-9_-]*) die "TOKENS: '$name' is not a plain token name" ;; esac
+    file="$HOME/.tok/$name"
+    if [ ! -e "$file" ]; then
+        warn "no $file here; hosts keep the $name token they have"
+        continue
+    fi
+    [ -r "$file" ] && grep -q '[^[:space:]]' "$file" ||
+        die "$file is empty, whitespace-only, or unreadable; refusing to push it"
+    refresh="$refresh $name"
+done
 
 # --- Roster ------------------------------------------------------------------
 
@@ -154,6 +180,7 @@ note "Hopper SSH host: $HOPPER_NODE (phases: $PHASES)"
 log "Plan: $(echo "$workers" | wc -w | tr -d ' ') workers, $(echo "$servers" | wc -w | tr -d ' ') servers"
 [ -n "$workers" ] && note "workers:$workers"
 [ -n "$servers" ] && note "servers:$servers"
+note "tokens:${refresh:- none}"
 if [ -n "${DRY_RUN:-}" ]; then
     log "DRY_RUN set; stopping here"
     exit 0
@@ -268,6 +295,24 @@ upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) |
 git fetch --prune
 git reset --hard "$upstream"
 
+# Refresh the operator's tokens where this host's deploy reads them. The
+# payloads arrive in rollout_refresh_tokens, defined ahead of this script; it is
+# called only now that the host is known to run postdoc. Written beside the
+# target and renamed, so a cut connection never leaves half a token behind.
+write_token() {
+    mkdir -p "$HOME/.tok"
+    chmod 700 "$HOME/.tok"
+    (umask 077; printf '%s' "$2" > "$HOME/.tok/$1.rollout")
+    if cmp -s "$HOME/.tok/$1.rollout" "$HOME/.tok/$1"; then
+        rm -f "$HOME/.tok/$1.rollout"
+        echo "token $1: unchanged"
+    else
+        mv -f "$HOME/.tok/$1.rollout" "$HOME/.tok/$1"
+        echo "token $1: refreshed"
+    fi
+}
+rollout_refresh_tokens
+
 # The Makefile is GNU make's. FreeBSD's `make` is BSD make, which cannot parse
 # it, and GNU make is installed there as `gmake`.
 mk=make
@@ -357,6 +402,18 @@ deploy_host() {
         printf "ROLLOUT_MIN_FREE_GB='%s'\n" "$MIN_FREE_GB"
         printf "ROLLOUT_URL='%s'\n" "$(printf '%s' "$URL" | sed "s/'/'\\\\''/g")"
         printf "ROLLOUT_HOPPER_HEALTH='%s'\n" "$(printf '%s' "$HOPPER_HEALTH" | sed "s/'/'\\\\''/g")"
+        # Each token is streamed by sed straight from its file into a quoted
+        # argument, so it never sits in a variable, an argv, or a TRACE line.
+        # Hopper is not a postdoc host and is sent none of them.
+        if [ "$role" != hopper ]; then
+            printf 'rollout_refresh_tokens() {\n'
+            for name in $refresh; do
+                printf "    write_token %s '" "$name"
+                sed "s/'/'\\\\''/g" "$HOME/.tok/$name"
+                printf "'\n"
+            done
+            printf '    :\n}\n'
+        fi
         remote_script "$role"
     } | ssh $SSH_OPTS -- "$host" $remote_sh >"$logfile" 2>&1 &
     ssh_pid=$!

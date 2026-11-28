@@ -181,6 +181,14 @@ without a manifest, it recovers literal flags from the installed service.
 A named address, `HOPPER=none` included, is preserved; an explicit rollout
 `URL=` overrides it.
 
+Secrets are not in the manifest. Instead, rollout copies each token named in
+`TOKENS` (default `rules llm`) from the operator's `~/.tok` to the deploying
+user's `~/.tok` on every postdoc host, over the ssh session's stdin, just
+before that host deploys. The deploy then installs it for the service and
+restarts the service if it changed. A token with no local file is skipped,
+and the host keeps the one it has. A blank token stops the rollout before
+any host is touched. `TOKENS=` turns the refresh off. Hopper is sent none.
+
 Rollout's Hopper phase now connects to `HOPPER_NODE` (default `10.9.8.10`),
 updates `$HOME/hopper`, runs `make deploy`, and checks
 `HOPPER_HEALTH` (default `http://127.0.0.1:8081/healthz` on that host).

@@ -66,7 +66,7 @@ def seen(ago):
 
 class RolloutTests(unittest.TestCase):
     def exercise(self, fail=False, override="", hosts="worker server-idle",
-                 phases="hopper workers servers", worker=None, **extra):
+                 phases="hopper workers servers", worker=None, tokens=None, **extra):
         with tempfile.TemporaryDirectory(prefix="postdoc-rollout-test-") as temporary:
             root = Path(temporary)
             commands = root / "bin"
@@ -87,6 +87,11 @@ class RolloutTests(unittest.TestCase):
             configs.mkdir()
             (configs / "serve.json").write_text(json.dumps(dict(HOPPER="none", IDLE="0", BIND="127.0.0.1:50555")))
             (configs / "worker.json").write_text(json.dumps(worker if worker is not None else dict(URL="https://custom-worker.example")))
+            # The operator's home, so the developer's real ~/.tok never leaks in.
+            controller = root / "controller"
+            (controller / ".tok").mkdir(parents=True)
+            for name, value in (tokens or {}).items():
+                (controller / ".tok" / name).write_text(value)
             script = root / "rollout.sh"
             source = (SCRIPTS / "rollout.sh").read_text()
             # Every platform's paths, so the host running the test cannot leak in.
@@ -97,7 +102,8 @@ class RolloutTests(unittest.TestCase):
             # MIN_FREE_GB=0 unless a test sets it: the preflight reads the real
             # disk, and a test must not depend on how full the developer's is.
             env = {**os.environ, "PATH": str(commands) + ":" + os.environ["PATH"],
-                   "ROLLOUT_TEST_ROOT": str(root), "HOPPER_NODE": "queue", "HOSTS": hosts,
+                   "ROLLOUT_TEST_ROOT": str(root), "HOME": str(controller),
+                   "HOPPER_NODE": "queue", "HOSTS": hosts,
                    "PHASES": phases, "URL": override, "FAIL_QUEUE": "1" if fail else "",
                    "MIN_FREE_GB": "0", **extra}
             result = subprocess.run(["/bin/sh", str(script)], env=env, text=True, capture_output=True, timeout=30)
@@ -105,6 +111,8 @@ class RolloutTests(unittest.TestCase):
                      for host in ("queue", "worker", "server") if (root / (host + ".calls")).exists()}
             self.files = {path.name: path.read_text() for path in root.glob("*.shell")}
             self.files.update({path.name: path.read_text() for path in root.glob("*.remote")})
+            self.tokens = {f"{path.parent.parent.name}/{path.name}": (path.read_text(), path.stat().st_mode & 0o777)
+                           for path in (root / "hosts").glob("*/.tok/*")}
             return result, calls
 
     def test_hopper_first_and_saved_server_optout_survives(self):
@@ -200,6 +208,48 @@ class RolloutTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("MIN_FREE_GB must be", result.stderr)
         self.assertEqual(calls, {})
+
+    def test_tokens_reach_every_postdoc_host_verbatim_and_never_hopper(self):
+        rules = "zd-o'neil\n"
+        llm = "line one\n  'quoted' $HOME `x`\n"
+        result, calls = self.exercise(tokens={"rules": rules, "llm": llm})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for host in ("worker", "server"):
+            self.assertEqual(self.tokens[host + "/rules"], (rules, 0o600))
+            self.assertEqual(self.tokens[host + "/llm"], (llm, 0o600))
+        self.assertFalse(any(key.startswith("queue/") for key in self.tokens))
+        self.assertNotIn("zd-o", self.files["queue.remote"])
+        # Delivered over stdin, never as part of the ssh command line.
+        for name, text in self.files.items():
+            if name.endswith(".shell"):
+                self.assertNotIn("zd-o", text)
+        self.assertNotIn("zd-o", result.stdout + result.stderr)
+        self.assertIn("tokens: rules llm", result.stdout)
+
+    def test_a_token_missing_here_is_skipped_and_the_host_keeps_its_own(self):
+        result, calls = self.exercise(hosts="worker", phases="workers", tokens={"rules": "r\n"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("hosts keep the llm token", result.stderr)
+        self.assertEqual(set(self.tokens), {"worker/rules"})
+
+    def test_a_blank_token_stops_the_rollout_before_any_host(self):
+        result, calls = self.exercise(tokens={"rules": "r\n", "llm": " \n"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to push it", result.stderr)
+        self.assertEqual(calls, {})
+        self.assertEqual(self.tokens, {})
+
+    def test_token_names_are_plain_words_because_they_become_paths(self):
+        result, calls = self.exercise(TOKENS="../../etc/passwd")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a plain token name", result.stderr)
+        self.assertEqual(calls, {})
+
+    def test_empty_tokens_pushes_nothing(self):
+        result, calls = self.exercise(hosts="worker", phases="workers", tokens={"rules": "r\n"}, TOKENS="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.tokens, {})
+        self.assertIn("tokens: none", result.stdout)
 
 
 if __name__ == "__main__":
