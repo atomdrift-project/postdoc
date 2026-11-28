@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "atomdrift-scan"
 version = "3.0.0-beta.4"
-source = "git+https://github.com/atomdrift-project/scan.git#5ad441a585f70b6449006bf02624103937bbc30d"
+source = "git+https://github.com/atomdrift-project/scan.git#6d3d8bf27d6d0c1d6219c0414bcf4624a33be7ef"
 dependencies = [
  "anyhow",
  "axum",
@@ -2026,7 +2026,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#047aa9a80c8015cb6ede0befbf05a490fdf529c0"
+source = "git+https://github.com/atomdrift-project/fletch.git#82fa0551d82c90f56dd840df8a1b258c32773202"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2788,7 +2788,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 [[package]]
 name = "isomer"
 version = "0.5.0"
-source = "git+https://github.com/atomdrift-project/isomer.git#26a3d2114d4f80fcd5557198ced695e1b2c0684c"
+source = "git+https://github.com/atomdrift-project/isomer.git#340506fcc11c9a064f3309fbaa823983c4fdc79c"
 dependencies = [
  "anyhow",
  "atomdrift-scan",
