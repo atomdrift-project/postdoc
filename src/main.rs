@@ -3,8 +3,8 @@
 //! Two modes. `worker` claims artifacts from hopper, judges them, and posts
 //! results back. `serve` answers beamline. Both are long-lived daemons; there
 //! is no one-shot analysis mode, because `atomscan` and `isomer` already are
-//! one. `iter-files` lists the files a sample tree holds for hopper's ingest
-//! walk, so the master runs one binary rather than postdoc and cleave.
+//! one. `iter-files` tells hopper which of the files new to its sample tree
+//! are samples, so the master runs one binary rather than postdoc and cleave.
 
 /// jemalloc, plus the compile-time tuning it reads at initialization.
 ///
@@ -281,18 +281,14 @@ enum Command {
         #[arg(long, default_value_t = server::DEFAULT_ANALYSIS_TIMEOUT_SECS)]
         analysis_timeout: u64,
     },
-    /// List the files under each target that cleave recognizes as analyzable,
-    /// one `{"path","type","sz"}` JSON line each, for hopper's ingest walk.
+    /// List the files among the targets (or under them, for a directory) that
+    /// cleave recognizes as analyzable, one `{"path","type","sz"}` JSON line
+    /// each. Hopper runs it on files its hash cache has never seen.
     #[command(name = "iter-files")]
     IterFiles {
-        /// Files or directories to enumerate.
+        /// Files or directories to classify.
         #[arg(required = true)]
         targets: Vec<String>,
-
-        /// Only list files modified at or after this Unix time (seconds), so an
-        /// incremental walk skips unchanged files before reading them.
-        #[arg(long, value_name = "UNIX_SECS")]
-        newer_than: Option<i64>,
     },
     /// Show postdoc's version and which rules it analyzes with.
     Version,
@@ -499,15 +495,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let command = cli.command;
     match command {
         // Classification is by magic bytes alone; no rules are read.
-        Command::IterFiles {
-            targets,
-            newer_than,
-        } => {
-            // No size ceiling: hopper applies its own when it hashes each file.
+        Command::IterFiles { mut targets } => {
+            // A file can move between hopper's walk and this run. One that is
+            // gone is not a sample, and must not fail the rest of the batch,
+            // as cleave's up-front existence check would.
+            targets.retain(|target| std::path::Path::new(target).exists());
+            // No size ceiling: hopper only sends files inside its own.
             let config = cleave::commands::IterFilesConfig {
                 targets: &targets,
                 max_file_size: 0,
-                newer_than,
+                newer_than: None,
             };
             cleave::commands::iter_files_command(&config, std::io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
@@ -724,26 +721,16 @@ mod tests {
         assert_eq!(feed(&auto, false), Choice::Auto);
     }
 
-    /// The argv hopper's ingest walk sends.
+    /// The argv hopper sends: a batch of files after `--`, so no path can be
+    /// read as a flag.
     #[test]
     fn iter_files_parses_hoppers_argv() {
-        let cli = Cli::try_parse_from([
-            "postdoc",
-            "iter-files",
-            "/data",
-            "--newer-than",
-            "1700000000",
-        ])
-        .unwrap();
-        let Command::IterFiles {
-            targets,
-            newer_than,
-        } = cli.command
-        else {
+        let cli =
+            Cli::try_parse_from(["postdoc", "iter-files", "--", "/data/a.tgz", "-b.whl"]).unwrap();
+        let Command::IterFiles { targets } = cli.command else {
             panic!("`iter-files` must parse as the iter-files command");
         };
-        assert_eq!(targets, ["/data"]);
-        assert_eq!(newer_than, Some(1_700_000_000));
+        assert_eq!(targets, ["/data/a.tgz", "-b.whl"]);
         assert!(
             Cli::try_parse_from(["postdoc", "iter-files"]).is_err(),
             "a target is required"
