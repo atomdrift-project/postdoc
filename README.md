@@ -90,7 +90,12 @@ The worker and server implementations now live here. The server keeps Scan's
 `/v1` contract, and the worker posts the same version 8 body
 `atomscan --hopper` does.
 
-There is no one-shot CLI. `atomscan` and `isomer` are the tools for that.
+**iter-files** lists the files under a directory that cleave recognizes as
+analyzable, one `{"path","type","sz"}` JSON line each. Hopper runs it to walk
+its sample tree, so the master needs postdoc and no separate cleave binary.
+
+There is no one-shot analysis CLI. `atomscan` and `isomer` are the tools for
+that.
 
 ## Build
 

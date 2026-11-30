@@ -2,7 +2,9 @@
 //!
 //! Two modes. `worker` claims artifacts from hopper, judges them, and posts
 //! results back. `serve` answers beamline. Both are long-lived daemons; there
-//! is no one-shot mode, because `atomscan` and `isomer` already are one.
+//! is no one-shot analysis mode, because `atomscan` and `isomer` already are
+//! one. `iter-files` lists the files a sample tree holds for hopper's ingest
+//! walk, so the master runs one binary rather than postdoc and cleave.
 
 /// jemalloc, plus the compile-time tuning it reads at initialization.
 ///
@@ -279,6 +281,19 @@ enum Command {
         #[arg(long, default_value_t = server::DEFAULT_ANALYSIS_TIMEOUT_SECS)]
         analysis_timeout: u64,
     },
+    /// List the files under each target that cleave recognizes as analyzable,
+    /// one `{"path","type","sz"}` JSON line each, for hopper's ingest walk.
+    #[command(name = "iter-files")]
+    IterFiles {
+        /// Files or directories to enumerate.
+        #[arg(required = true)]
+        targets: Vec<String>,
+
+        /// Only list files modified at or after this Unix time (seconds), so an
+        /// incremental walk skips unchanged files before reading them.
+        #[arg(long, value_name = "UNIX_SECS")]
+        newer_than: Option<i64>,
+    },
     /// Show postdoc's version and which rules it analyzes with.
     Version,
     /// Sign in to Atomdrift, for the zero-day and supporter feeds. Shared
@@ -429,6 +444,8 @@ fn main() -> ExitCode {
                     tracing_subscriber::EnvFilter::new("postdoc=info,scan=info,cache_sweep=info")
                 }),
         )
+        // Stdout carries command output (`iter-files` JSON lines, `version`).
+        .with_writer(std::io::stderr)
         .init();
 
     _scratch.cleanup_abandoned();
@@ -447,7 +464,9 @@ fn main() -> ExitCode {
     scan::runtime::install_diagnostics();
     // Reclaim stale and oversized caches on a recurring loop, as a
     // never-exiting daemon needs.
-    scan::cache_cleanup::start(true);
+    if matches!(cli.command, Command::Worker { .. } | Command::Serve { .. }) {
+        scan::cache_cleanup::start(true);
+    }
     match run(cli) {
         Ok(code) => code,
         Err(error) => {
@@ -479,6 +498,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     scan::traits_repo::prepare_runtime_env();
     let command = cli.command;
     match command {
+        // Classification is by magic bytes alone; no rules are read.
+        Command::IterFiles {
+            targets,
+            newer_than,
+        } => {
+            // No size ceiling: hopper applies its own when it hashes each file.
+            let config = cleave::commands::IterFilesConfig {
+                targets: &targets,
+                max_file_size: 0,
+                newer_than,
+            };
+            cleave::commands::iter_files_command(&config, std::io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
         // The feed was resolved above, the way every command's is.
         Command::Version => {
             println!(
@@ -689,6 +722,32 @@ mod tests {
             "http://h:8081",
         ];
         assert_eq!(feed(&auto, false), Choice::Auto);
+    }
+
+    /// The argv hopper's ingest walk sends.
+    #[test]
+    fn iter_files_parses_hoppers_argv() {
+        let cli = Cli::try_parse_from([
+            "postdoc",
+            "iter-files",
+            "/data",
+            "--newer-than",
+            "1700000000",
+        ])
+        .unwrap();
+        let Command::IterFiles {
+            targets,
+            newer_than,
+        } = cli.command
+        else {
+            panic!("`iter-files` must parse as the iter-files command");
+        };
+        assert_eq!(targets, ["/data"]);
+        assert_eq!(newer_than, Some(1_700_000_000));
+        assert!(
+            Cli::try_parse_from(["postdoc", "iter-files"]).is_err(),
+            "a target is required"
+        );
     }
 
     #[test]
