@@ -717,7 +717,7 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
             .await
             .ok()
             .flatten();
-        if same_analyzer(&record, local) {
+        if same_analyzer(&record, local.as_deref()) {
             let decided = V1Decision::corpus(&record, Some(&sha), None, req.budget);
             let mut resp = answered(decided, corpus_source(source), req.elapsed_ms());
             if let Some(name) = req.follow.policy.follow_name()
@@ -2163,6 +2163,9 @@ mod tests {
         index.put(&Verdict {
             sha256: sha.clone(),
             lvl: Level::At(0),
+            traits: None,
+            traits_at: None,
+            feed: None,
             eng: "local".into(),
             at: "2026-10-29T00:00:00Z".into(),
             purl: None,
@@ -2200,6 +2203,9 @@ mod tests {
         index.replace(&Verdict {
             sha256: clean_sha.clone(),
             lvl: Level::Clean,
+            traits: None,
+            traits_at: None,
+            feed: None,
             eng: "local".into(),
             at: "2026-01-02T00:00:00Z".into(),
             purl: Some(purl.into()),
@@ -2507,6 +2513,9 @@ mod tests {
             at: "2026-08-01T00:00:00Z".into(),
             purl: Some("pkg:npm/evil@1.0.0".into()),
             why: Some("Reverse shell in postinstall.".into()),
+            traits: None,
+            traits_at: None,
+            feed: None,
             hits: vec![Hit {
                 id: "objectives/c2/backdoor".into(),
                 crit: 5,
@@ -2659,6 +2668,9 @@ mod tests {
             // What the index holds, which is always the normalized key.
             purl: Some(normalized.to_string()),
             why: None,
+            traits: None,
+            traits_at: None,
+            feed: None,
             hits: Vec::new(),
         };
 
@@ -2718,6 +2730,9 @@ mod tests {
             at: "2026-08-01T00:00:00Z".into(),
             purl: Some("pkg:cargo/tokio@1.40.0".into()),
             why: None,
+            traits: None,
+            traits_at: None,
+            feed: None,
             hits: (0..10)
                 .map(|i| hit(&format!("testing/harness::{i}"), 3))
                 .collect(),
