@@ -219,20 +219,21 @@ gets one answer and a caller need not know two services exist. Without
       "sha256": "2cf24dba…",
       "severity": "hostile",
       "fires_at": 3,
-      "own_fires_at": 3,
       "reason": "Postinstall launches a reverse shell.",
+      "label": null,
       "findings": [{"id": "objectives/execution/shell/bash", "crit": 5}],
       "engine_version": "2.8.0",
       "traits_version": "e9489",
       "traits_at": "2026-07-30T12:00:00Z",
-      "feed": "supporter",
-      "analyzed_at": "2026-08-01T00:00:00Z"
+      "analyzed_at": "2026-08-01T00:00:00Z",
+      "schema": 2
     }
 
-`own_fires_at` is the analysis's own level, before threat-feed citations
-tightened it into `fires_at`. `traits_version`, `traits_at` and `feed` name
-the rules behind the verdict, so a reader with rules of its own (`atomscan`
-asking Uplink) can tell whether its rules would reach the same answer.
+`fires_at` is the level; `label` (a review's ruling) and `findings` say why,
+with outside evidence as `intel/` findings. `traits_version` and `traits_at`
+name the rules behind the verdict and when they were written, so a reader
+with rules of its own (`atomscan` asking Uplink) can tell whether its rules
+would reach the same answer, or are older.
 
 One package answers with one object; a repeated `purl` answers with a
 list, in the order asked. Every field is always present — `null` when
