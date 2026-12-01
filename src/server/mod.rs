@@ -1288,7 +1288,14 @@ fn cores_busy(
     (total > 0).then(|| cpus as f64 * busy as f64 / total as f64)
 }
 
-/// The router and the state behind it. Must run inside a tokio runtime.
+/// [`assemble`] off the reactor: it probes each hopper address's role, which
+/// blocks for up to a timeout per address.
+async fn assembled(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
+    tokio::task::spawn_blocking(move || assemble(config)).await?
+}
+
+/// The router and the state behind it. Must run inside a tokio runtime, on a
+/// thread that may block.
 fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
     config.validate()?;
     tracing::info!(model_dir = %config.model_dir.display(), "starting — resources loading in background");
@@ -1585,7 +1592,7 @@ pub(crate) async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // growth from allocator fragmentation across thousands of analyses.
     cleave::memory_tracker::configure_jemalloc_low_memory();
 
-    let (app, state) = assemble(config)?;
+    let (app, state) = assembled(config).await?;
     // Enforces the RSS ceiling on wall-clock time, independent of request
     // traffic: memory can grow between requests (fragmentation, background
     // YARA work). Skipped when throttling is disabled. Sustained overload

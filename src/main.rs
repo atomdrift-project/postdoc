@@ -581,6 +581,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // corpus deferral for unknown lookups, and whether the companion
             // idle worker has anything to claim.
             let hopper = hopper.filter(|url| !url.trim().is_empty());
+            // The token goes to every address, replicas included.
+            for addresses in [hopper.as_deref(), hopper_replica.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                scan::hopper::warn_if_cleartext(addresses);
+            }
             let config = server::Startup {
                 bind,
                 max_size_mb,

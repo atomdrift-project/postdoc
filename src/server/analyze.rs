@@ -275,10 +275,31 @@ impl Leader {
         let url = self.flight.key().url().map(str::to_owned);
         let refresh = self.follow.refresh;
         let origin = self.origin.clone();
+        // Uploaded bytes are typed by the name their caller chose, so a
+        // re-analysis (`force`, `full`, `refresh`) under a harmless name could
+        // grade known malware lower. Answer the caller, but file nothing over
+        // a graver verdict already held.
+        let held = if self.flight.key().is_upload() {
+            held_level(state.corpus.as_deref(), &result.sha256).await
+        } else {
+            None
+        };
+        let lowers = held.is_some_and(|held| graver(held, result.level));
+        if lowers {
+            tracing::warn!(
+                id = self.request_id,
+                sha256 = %result.sha256,
+                held = ?held,
+                analyzed = ?result.level,
+                "re-analysis of uploaded bytes graded them lower than the verdict held; not filed"
+            );
+        }
         let filed = tokio::task::spawn_blocking(move || {
-            index_verdict(&result, purl.as_deref(), url.as_deref(), refresh);
-            if let Some(uploader) = &state.uploader {
-                renew(uploader, &mut result, purl, origin.as_ref());
+            if !lowers {
+                index_verdict(&result, purl.as_deref(), url.as_deref(), refresh);
+                if let Some(uploader) = &state.uploader {
+                    renew(uploader, &mut result, purl, origin.as_ref());
+                }
             }
             result
         })
@@ -290,6 +311,30 @@ impl Leader {
                 Outcome::Failed(ApiError::internal())
             }
         }
+    }
+}
+
+/// The level held for `sha256`: the local index's, else the corpus's.
+async fn held_level(corpus: Option<&Corpus>, sha256: &str) -> Option<scan::model::Level> {
+    let local = scan::lookup::global().and_then(|index| index.sha(sha256));
+    if let Some(verdict) = local {
+        return Some(verdict.lvl);
+    }
+    let (reached, _) = corpus?.known_with_source(Some(sha256), None, false).await;
+    match reached {
+        Reached::Record(record) => Some(record.fires_at),
+        Reached::Nothing | Reached::Unreachable => None,
+    }
+}
+
+/// Whether `held` is the graver of two levels: it fires where `analyzed` does
+/// not, or at a tighter budget.
+fn graver(held: scan::model::Level, analyzed: scan::model::Level) -> bool {
+    use scan::model::Level;
+    match (held, analyzed) {
+        (Level::At(held), Level::At(analyzed)) => held < analyzed,
+        (Level::At(_), Level::Clean | Level::Manual) => true,
+        _ => false,
     }
 }
 
@@ -415,8 +460,8 @@ pub(super) fn index_verdict(
 /// answer on its next lookup. Blocking: the upload queue is bounded.
 ///
 /// Fetched dependencies go first, so each one's row exists before its own
-/// verdict lands, then the result — under its own sha256, unless
-/// `classify_purl`'s registry fallback redirected or suppressed it (see
+/// verdict lands, then the result — under its own sha256, and only when it
+/// judged those bytes: a registry-metadata fallback posts no verdict (see
 /// [`HopperRoute`]). Each dependency's upload names `origin`.
 fn renew(
     uploader: &Uploader,
@@ -428,12 +473,10 @@ fn renew(
     if !deps.is_empty() {
         uploader.submit_dependencies(deps, &result.version, &result.analyzed_at, origin);
     }
-    let sha = match &result.hopper_route {
-        HopperRoute::Suppress => return,
-        HopperRoute::Redirect(sha) => sha.clone(),
-        HopperRoute::Normal => result.sha256.clone(),
-    };
-    uploader.submit(sha, purl, result);
+    // A verdict is only ever posted under the bytes it judged.
+    if result.hopper_route == HopperRoute::Normal {
+        uploader.submit(result.sha256.clone(), purl, result);
+    }
 }
 
 /// Analyze uploaded bytes in memory, then offer them to hopper.
@@ -718,17 +761,14 @@ fn classify_url(
 /// registry's JSON record, not a real artifact, and it hashes differently
 /// every time it's built (`with_age()`-derived fields are relative to the
 /// call), so treating it as content-addressed mints hopper a fresh,
-/// never-deduplicating row on every single fetch — confirmed 2026-08-27
-/// against production (`lodash.once@4.1.1` and friends: 8-9 distinct shas for
-/// 8-9 fetches of the identical coordinate, in under two hours).
+/// never-deduplicating row on every single fetch.
 ///
 /// Looks up whether hopper already holds *real* content for this purl (a
 /// prior successful fetch, by this process or another producer). If so,
 /// backfills this fresh registry metadata onto that existing sha as
-/// provenance-only — no bytes move — and the caller's verdict should redirect
-/// onto it too. If hopper has never seen this coordinate under any sha, there
-/// is nothing to attach to; the caller's verdict is suppressed rather than
-/// minting a placeholder that would just be more of the same churn.
+/// provenance-only — no bytes move, and no verdict: the fallback's verdict
+/// judged the registry's JSON, not that content. If hopper has never seen
+/// this coordinate under any sha, there is nothing to attach to.
 ///
 /// Runs on a blocking thread, and reads the corpus by blocking on the runtime
 /// handle it was given.
@@ -747,16 +787,15 @@ fn offer_registry_fallback(
     let Reached::Record(record) = reached else {
         return HopperRoute::Suppress;
     };
-    let Some(real_sha) = record.sha256 else {
-        return HopperRoute::Suppress;
-    };
-    if let Some((uploader, origin)) = hopper
-        && let Some(artifact) =
-            scan::engine::registry_fallback_artifact(name, &real_sha, purl, registry_provenance)
-    {
-        uploader.submit_artifacts(vec![artifact], origin);
-    }
-    HopperRoute::Redirect(real_sha)
+    let (uploader, origin) = hopper.unzip();
+    scan::engine::registry_backfill(
+        uploader,
+        record.sha256,
+        name,
+        purl,
+        registry_provenance,
+        origin.flatten(),
+    )
 }
 
 #[cfg(test)]
@@ -815,9 +854,9 @@ mod tests {
     }
 
     /// A registry-metadata fallback for a purl hopper already holds real
-    /// content for redirects onto that sha instead of minting a new one.
+    /// content for backfills onto that sha instead of minting a new one.
     #[tokio::test]
-    async fn known_purl_redirects_the_registry_fallback() {
+    async fn known_purl_backfills_the_registry_fallback() {
         let body = format!(r#"{{"sha256":"{}"}}"#, "b".repeat(64));
         let (base, server) = one_response(format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -827,9 +866,22 @@ mod tests {
         let route = fallback_route(&base, "pkg:npm/known-package@1.0.0").await;
         server.join().expect("server thread");
         match route {
-            HopperRoute::Redirect(sha) => assert_eq!(sha, "b".repeat(64)),
-            other => panic!("expected a redirect onto the known sha, got {other:?}"),
+            HopperRoute::Backfilled(sha) => assert_eq!(sha, "b".repeat(64)),
+            other => panic!("expected a backfill onto the known sha, got {other:?}"),
         }
+    }
+
+    /// A level held graver is one that fires where the new one does not, or
+    /// at a tighter budget.
+    #[test]
+    fn a_held_level_is_graver_when_it_fires_tighter() {
+        use scan::model::Level;
+        assert!(graver(Level::At(3), Level::Clean));
+        assert!(graver(Level::At(3), Level::At(500)));
+        assert!(graver(Level::At(3), Level::Manual));
+        assert!(!graver(Level::At(3), Level::At(3)));
+        assert!(!graver(Level::At(500), Level::At(3)));
+        assert!(!graver(Level::Clean, Level::At(3)));
     }
 
     /// No corpus to ask is nothing to attach to.

@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     scanners.run(&mut result, Input::Path(&new));
     let body = result
-        .full_body(false)
+        .full_body(scan::engine::Members::Kept)
         .ok_or("the result could not be written as a version 8 body")?;
     std::io::stdout().lock().write_all(&body)?;
     Ok(())

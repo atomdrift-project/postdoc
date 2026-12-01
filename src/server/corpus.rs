@@ -297,7 +297,7 @@ impl Corpus {
         }
 
         for base in self.order_at(Instant::now()) {
-            match self.ask(base, &path).await {
+            match self.ask(base, &path, sha).await {
                 // An answer, whichever kind. A 404 is believed: from the
                 // primary it is the truth, and from the replica, reached only
                 // when the primary is down, it is the best answer there is.
@@ -382,7 +382,14 @@ impl Corpus {
     }
 
     /// One endpoint's answer, or `None` when it could not give one.
-    async fn ask(&self, base: &str, path: &str) -> Option<(Reached, Option<CorpusSource>)> {
+    /// A record for other bytes than the `sha` asked about is no answer about
+    /// them.
+    async fn ask(
+        &self,
+        base: &str,
+        path: &str,
+        sha: Option<&str>,
+    ) -> Option<(Reached, Option<CorpusSource>)> {
         for attempt in 0..=READ_RETRIES {
             self.count(base, |a| &a.asked);
             let mut request = self.client.get(format!("{base}{path}"));
@@ -430,6 +437,15 @@ impl Corpus {
                     // A pending record is "held, nobody has looked at it": no
                     // verdict, and no failure either.
                     Ok(record) if record.is_pending() => Some((Reached::Nothing, source)),
+                    Ok(record) if !names(&record, sha) => {
+                        tracing::warn!(
+                            endpoint = %base,
+                            asked = sha.unwrap_or_default(),
+                            answered = record.sha256.as_deref().unwrap_or_default(),
+                            "corpus answered for other bytes; answering unavailable",
+                        );
+                        Some((Reached::Unreachable, source))
+                    }
                     Ok(record) => Some((Reached::Record(Box::new(record)), source)),
                     // Reachable, but not speaking our protocol — a proxy's error
                     // page, a schema we do not know, a body past the cap. Not a
@@ -457,11 +473,13 @@ impl Corpus {
                     None
                 }
                 // Any other 4xx is this request being wrong, which the next
-                // endpoint would also say. 5xx is the endpoint being unwell, which
-                // it might not.
+                // endpoint would also say, so it is not retried elsewhere. It is
+                // still no answer about the artifact: `Nothing` would tell a gate
+                // the bytes were never analyzed and let it fail open. 5xx is the
+                // endpoint being unwell, which the next might not be.
                 status if (400..500).contains(&status) => {
-                    tracing::warn!(endpoint = %base, status, "corpus refused the query");
-                    Some((Reached::Nothing, source))
+                    tracing::warn!(endpoint = %base, status, "corpus refused the query; answering unavailable");
+                    Some((Reached::Unreachable, source))
                 }
                 status => {
                     tracing::warn!(endpoint = %base, status, "corpus returned an error");
@@ -518,6 +536,15 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Whether `record` is about the bytes `sha` names, when a digest was asked
+/// about. A record naming none (feed-only rows send `""`) is about the
+/// coordinate, and stands.
+fn names(record: &scan::hopper::Record, sha: Option<&str>) -> bool {
+    match (sha, record.sha256.as_deref().filter(|s| !s.is_empty())) {
+        (Some(asked), Some(answered)) => asked.eq_ignore_ascii_case(answered),
+        _ => true,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,7 +882,21 @@ mod tests {
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
-            Reached::Nothing,
+            Reached::Unreachable,
+            "no answer about the artifact, and not asked again elsewhere",
+        );
+    }
+
+    /// A record for other bytes than those asked about says nothing of them.
+    #[tokio::test]
+    async fn a_record_for_other_bytes_is_unavailable() {
+        let other: &'static str =
+            format!(r#"{{"sha256":"{}","fires_at":0}}"#, "b".repeat(64)).leak();
+        let c = corpus(&endpoint("200 OK", other), "");
+        let asked = "a".repeat(64);
+        assert_eq!(
+            c.known_with_source(Some(&asked), None, false).await.0,
+            Reached::Unreachable,
         );
     }
 

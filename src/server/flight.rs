@@ -36,8 +36,9 @@ pub(super) enum FlightKey {
     /// concurrent requests for one artifact share a single analysis and the
     /// first one in decides the answer. cleave does type the file by its
     /// extension, so a follower that named the same bytes differently gets the
-    /// leader's framing of them — an acceptable trade for one analysis per
-    /// artifact, since it takes a deliberate race to arrange.
+    /// leader's framing of them, and a re-analysis under another name may
+    /// grade them differently: one that grades them lower than the verdict
+    /// held is answered but never filed (see `Leader::file`).
     Sha(String),
     /// Package URL — `POST /analyze-purl`.
     Purl(String),
@@ -99,6 +100,11 @@ impl FlightKey {
 
     /// The package this analysis was requested by, when it was requested by
     /// one. Uploads carry a digest and a filename, never a locator.
+    /// Whether this analysis is of bytes a caller uploaded.
+    pub(super) fn is_upload(&self) -> bool {
+        matches!(self, Self::Sha(_) | Self::ShaFollow(_, _))
+    }
+
     pub(super) fn purl(&self) -> Option<&str> {
         match self {
             Self::Purl(purl) | Self::PurlFollow(purl, _) => Some(purl),
