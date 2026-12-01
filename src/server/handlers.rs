@@ -10,9 +10,9 @@ use axum::response::{IntoResponse, Json, Response};
 use std::sync::Arc;
 
 use super::AppState;
-use super::analyze::index_query;
 use super::error::ApiError;
 use super::flight::FlightKey;
+use scan::server::locate::{index_query, normalize_pkg_purl, valid_http_url};
 
 /// The name an upload is typed, offered to hopper and reported under.
 ///
@@ -52,51 +52,7 @@ pub(super) fn sanitize_upload_filename(raw: &str) -> String {
     }
 }
 
-/// Canonical `pkg:…` form, or a 400 message. Same prefixing rule as `atomscan purl`.
-///
-/// A raw control character is refused, as [`valid_http_url`] refuses one: a
-/// PURL percent-encodes anything outside its grammar, and the normalized form
-/// is logged, stored and echoed in a response header.
-pub(super) fn normalize_pkg_purl(raw: &str) -> Result<String, &'static str> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("missing purl");
-    }
-    if raw.chars().any(char::is_control) {
-        return Err("not a package URL");
-    }
-    let prefixed = if raw.starts_with("pkg:") {
-        raw.to_string()
-    } else {
-        format!("pkg:{raw}")
-    };
-    fletch::purl::normalize(&prefixed).ok_or("not a package URL")
-}
-
-/// Whether `raw` is an absolute http(s) URL. Callers keep and log `raw`
-/// itself, and `Url::parse` silently drops tab, CR and LF, so a raw control
-/// character (a forged log line, a terminal escape) is refused outright; a
-/// real URL percent-encodes them.
-pub(super) fn valid_http_url(raw: &str) -> bool {
-    !raw.chars().any(char::is_control)
-        && reqwest::Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-}
-
-/// Render the shared outcome as this request's response. `elapsed_ms` is the
-/// caller's own wall time, so a follower reports how long *it* waited, `shared`
-/// marks the response as one that rode another request's analysis, and `key`
-/// names the artifact on the access line.
-pub(super) fn pick_verdict(
-    by_sha: Option<scan::lookup::Verdict>,
-    by_purl: impl FnOnce() -> Option<scan::lookup::Verdict>,
-    sha: &str,
-) -> Option<scan::lookup::Verdict> {
-    if by_sha.is_some() {
-        return by_sha;
-    }
-    by_purl().filter(|v| v.sha256.eq_ignore_ascii_case(sha))
-}
-
+/// Query for `GET /v1/status`.
 ///
 /// Both identifiers travel as query parameters. A PURL's own grammar carries
 /// `/`, `?` and `#` — `pkg:npm/@scope/name@1.0.0?arch=x64` in a path segment
@@ -226,22 +182,6 @@ pub(super) async fn status(
 mod tests {
     use super::*;
 
-    /// `Url::parse` drops tab/CR/LF, but the raw string is what gets stored and
-    /// logged: a raw control character must be refused, not normalized away.
-    #[test]
-    fn submitted_urls_refuse_raw_control_characters() {
-        assert!(valid_http_url("https://a.example/x?q=%0A"));
-        for raw in [
-            "https://a.example/x\nINFO forged",
-            "https://a.example/x\r\n",
-            "https://a.example/\tx",
-            "https://a.example/\u{1b}[2J",
-            "file:///etc/passwd",
-        ] {
-            assert!(!valid_http_url(raw), "{raw:?}");
-        }
-    }
-
     /// A hostile upload filename must not be able to panic the request. A
     /// Unicode-aware filter kept multi-byte characters, and the tail
     /// truncation then sliced one in half.
@@ -269,89 +209,5 @@ mod tests {
             sanitize_upload_filename("left-pad-1.3.0.tgz"),
             "left-pad-1.3.0.tgz"
         );
-    }
-
-    #[test]
-    fn normalize_pkg_purl_accepts_bare_and_full() {
-        assert_eq!(
-            normalize_pkg_purl("pkg:npm/left-pad@1.3.0").unwrap(),
-            "pkg:npm/left-pad@1.3.0"
-        );
-        assert_eq!(
-            normalize_pkg_purl("npm/left-pad@1.3.0").unwrap(),
-            "pkg:npm/left-pad@1.3.0"
-        );
-        assert!(normalize_pkg_purl("").is_err());
-        assert!(normalize_pkg_purl("not a purl").is_err());
-        assert!(normalize_pkg_purl("pkg:npm/a\nINFO forged@1.0.0").is_err());
-        assert!(normalize_pkg_purl("pkg:npm/a\u{85}b@1.0.0").is_err());
-    }
-}
-
-#[cfg(test)]
-mod pick_verdict_tests {
-    use super::pick_verdict;
-    use scan::lookup::Verdict;
-
-    fn verdict(sha: &str, eng: &str) -> Verdict {
-        Verdict {
-            sha256: sha.to_owned(),
-            lvl: scan::model::Level::Clean,
-            eng: eng.to_owned(),
-            traits: None,
-            traits_at: None,
-            feed: None,
-            at: "2026-01-01T00:00:00Z".to_owned(),
-            purl: None,
-            why: None,
-            hits: Vec::new(),
-        }
-    }
-
-    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    #[test]
-    fn a_digest_hit_wins_and_costs_no_purl_lookup() {
-        let mut asked = false;
-        let got = pick_verdict(
-            Some(verdict(SHA, "by-sha")),
-            || {
-                asked = true;
-                Some(verdict(SHA, "by-purl"))
-            },
-            SHA,
-        );
-        assert_eq!(got.expect("verdict").eng, "by-sha");
-        assert!(!asked, "an exact hit must not cost a second index lookup");
-    }
-
-    // The second chance: the index knows the release even though these exact
-    // bytes are new to it, and the digests agree.
-    #[test]
-    fn the_purl_answers_when_the_digest_is_unknown() {
-        let got = pick_verdict(None, || Some(verdict(SHA, "by-purl")), SHA);
-        assert_eq!(got.expect("verdict").eng, "by-purl");
-    }
-
-    // The guard the pair exists for: the release resolved to other bytes.
-    #[test]
-    fn a_purl_verdict_for_other_bytes_is_refused() {
-        let got = pick_verdict(None, || Some(verdict(OTHER, "different-artifact")), SHA);
-        assert!(
-            got.is_none(),
-            "served a verdict about bytes nobody asked about"
-        );
-    }
-
-    #[test]
-    fn digest_comparison_is_case_insensitive() {
-        let got = pick_verdict(None, || Some(verdict(&SHA.to_uppercase(), "by-purl")), SHA);
-        assert!(got.is_some(), "hex case must not decide identity");
-    }
-
-    #[test]
-    fn neither_key_known_is_no_verdict() {
-        assert!(pick_verdict(None, || None, SHA).is_none());
     }
 }

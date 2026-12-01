@@ -219,6 +219,13 @@ impl ApiError {
 }
 
 /// The legacy shape.
+impl From<scan::server::locate::Refusal> for ApiError {
+    fn from(refusal: scan::server::locate::Refusal) -> Self {
+        let (status, code, message) = refusal.into_parts();
+        Self::new(status, code, message)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         self.render(&*self.message)

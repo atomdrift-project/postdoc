@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use scan::server::locate::{CorpusSource, Reached};
+
 /// How long a hopper read may take before the endpoint counts as unreachable.
 ///
 /// Short on purpose. Hopper answers this route from an in-memory record pool
@@ -45,70 +47,6 @@ const REST: Duration = Duration::from_secs(10);
 /// Largest corpus record accepted. A record is a verdict and a handful of
 /// findings — kilobytes; this stops a peer streaming until memory runs out.
 const MAX_RECORD_BODY: usize = 16 * 1024 * 1024;
-
-/// What hopper said about an artifact.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Reached {
-    /// The corpus holds a record for it.
-    Record(Box<CorpusRecord>),
-    /// The corpus answered and holds nothing, or holds bytes nobody has
-    /// analyzed. Either way there is no verdict — and nothing is wrong.
-    Nothing,
-    /// No endpoint could be reached. Says nothing about the artifact, which is
-    /// the whole reason it is distinct from [`Self::Nothing`].
-    Unreachable,
-}
-
-/// Where a reachable corpus answer was served. Hopper supplies this header so
-/// a replica relay can distinguish its local database from the primary it
-/// contacted for a `fresh=1` read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CorpusSource {
-    Replica,
-    Primary,
-}
-
-/// One artifact as hopper's `/v1/lookup` reports it.
-///
-/// Every field is optional because the corpus spans several eras of stored
-/// record: `fires_at` in particular is absent for rows written before levels
-/// existed, and a missing level must stay missing rather than become a zero.
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
-pub(crate) struct CorpusRecord {
-    #[serde(default)]
-    pub(crate) sha256: Option<String>,
-    #[serde(default)]
-    pub(crate) purl: Option<String>,
-    #[serde(default)]
-    pub(crate) fires_at: scan::model::Level,
-    #[serde(default)]
-    pub(crate) engine_version: Option<String>,
-    #[serde(default)]
-    pub(crate) traits_version: Option<String>,
-    #[serde(default)]
-    pub(crate) analyzed_at: Option<String>,
-    #[serde(default)]
-    pub(crate) reason: Option<String>,
-    #[serde(default)]
-    pub(crate) findings: Vec<CorpusFinding>,
-    /// `analyzed`, or `pending` when hopper holds the bytes but nothing has
-    /// analyzed them yet. A pending record carries no verdict.
-    #[serde(default)]
-    pub(crate) state: Option<String>,
-}
-
-/// One of the artifact's strongest traits, as the corpus stores them.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub(crate) struct CorpusFinding {
-    pub(crate) id: String,
-    #[serde(default)]
-    pub(crate) crit: u8,
-    /// A sentence for a person, present only on findings the analyzer did not
-    /// produce. A trait id describes itself; a citation does not, and the
-    /// record's `reason` is already taken when the verdict was also measured.
-    #[serde(default)]
-    pub(crate) desc: Option<String>,
-}
 
 /// Sample bytes hopper served, and their digest.
 #[derive(Debug)]
@@ -331,26 +269,11 @@ impl Corpus {
     }
 
     /// Ask the corpus and retain the serving source for the HTTP response.
+    ///
+    /// `fresh` asks Hopper's authoritative side even when the answer comes
+    /// from the replica: an explicit refresh is a read-after-write request,
+    /// which accepting replication lag would defeat.
     pub(crate) async fn known_with_source(
-        &self,
-        sha: Option<&str>,
-        purl: Option<&str>,
-    ) -> (Reached, Option<CorpusSource>) {
-        self.known_with_source_inner(sha, purl, false).await
-    }
-
-    /// Ask Hopper's authoritative side even when the answer comes from the
-    /// replica. Used by an explicit refresh, where accepting replication lag
-    /// would defeat the caller's read-after-write request.
-    pub(crate) async fn known_fresh_with_source(
-        &self,
-        sha: Option<&str>,
-        purl: Option<&str>,
-    ) -> (Reached, Option<CorpusSource>) {
-        self.known_with_source_inner(sha, purl, true).await
-    }
-
-    async fn known_with_source_inner(
         &self,
         sha: Option<&str>,
         purl: Option<&str>,
@@ -502,13 +425,11 @@ impl Corpus {
             return match status {
                 200 => match crate::worker::read_capped(response, MAX_RECORD_BODY)
                     .await
-                    .and_then(|body| Ok(serde_json::from_slice::<CorpusRecord>(&body)?))
+                    .and_then(|body| Ok(serde_json::from_slice::<scan::hopper::Record>(&body)?))
                 {
                     // A pending record is "held, nobody has looked at it": no
                     // verdict, and no failure either.
-                    Ok(record) if record.state.as_deref() == Some("pending") => {
-                        Some((Reached::Nothing, source))
-                    }
+                    Ok(record) if record.is_pending() => Some((Reached::Nothing, source)),
                     Ok(record) => Some((Reached::Record(Box::new(record)), source)),
                     // Reachable, but not speaking our protocol — a proxy's error
                     // page, a schema we do not know, a body past the cap. Not a
@@ -549,6 +470,17 @@ impl Corpus {
             };
         }
         None
+    }
+}
+
+impl scan::server::locate::Corpus for Corpus {
+    fn known(
+        &self,
+        sha: Option<&str>,
+        purl: Option<&str>,
+        fresh: bool,
+    ) -> impl std::future::Future<Output = (Reached, Option<CorpusSource>)> + Send {
+        self.known_with_source(sha, purl, fresh)
     }
 }
 
@@ -607,7 +539,7 @@ mod tests {
 
     #[test]
     fn lookup_records_retain_the_traits_version() {
-        let record: CorpusRecord = serde_json::from_str(
+        let record: scan::hopper::Record = serde_json::from_str(
             r#"{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","traits_version":"abc12"}"#,
         )
         .expect("corpus record");
@@ -697,7 +629,7 @@ mod tests {
         // a timeout.
         let c = corpus("http://127.0.0.1:1", "");
         assert_eq!(
-            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
             Reached::Unreachable,
@@ -712,7 +644,7 @@ mod tests {
         let before = c.order_at(Instant::now());
         assert_eq!(before.first(), Some(&"http://127.0.0.1:1"));
         let _ = c
-            .known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            .known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
             .await;
         assert_eq!(
             c.order_at(Instant::now()).first(),
@@ -833,7 +765,7 @@ mod tests {
         let (base, attempts) = flaky_endpoint();
         let c = corpus(&base, "");
         assert!(matches!(
-            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
             Reached::Record(_)
@@ -885,7 +817,7 @@ mod tests {
             let replica = endpoint("200 OK", r#"{"sha256":"abc","fires_at":-1}"#);
             let c = corpus(&primary, &replica);
             let reached = c
-                .known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+                .known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0;
             let Reached::Record(record) = reached else {
@@ -904,7 +836,7 @@ mod tests {
         let b = endpoint("403 Forbidden", r#"{"error":"nope"}"#);
         let c = corpus(&a, &b);
         assert_eq!(
-            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
             Reached::Unreachable,
@@ -920,7 +852,7 @@ mod tests {
         let replica = endpoint("200 OK", r#"{"sha256":"abc","fires_at":-1}"#);
         let c = corpus(&primary, &replica);
         assert_eq!(
-            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
             Reached::Nothing,
@@ -934,7 +866,7 @@ mod tests {
         let pending = endpoint("200 OK", r#"{"sha256":"abc","state":"pending"}"#);
         let c = corpus(&pending, "");
         assert_eq!(
-            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
             Reached::Nothing,
@@ -948,7 +880,7 @@ mod tests {
     async fn an_unreadable_record_is_unavailable_not_unknown() {
         let c = corpus(&endpoint("200 OK", "<html>gateway error</html>"), "");
         assert_eq!(
-            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"))
+            c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0,
             Reached::Unreachable,

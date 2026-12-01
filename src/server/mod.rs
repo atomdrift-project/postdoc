@@ -21,7 +21,6 @@ mod access;
 mod acl;
 mod analyze;
 mod corpus;
-mod decision;
 mod diag;
 mod error;
 mod flight;

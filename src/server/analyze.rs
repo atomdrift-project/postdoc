@@ -13,13 +13,14 @@ use std::time::Instant;
 
 use tokio::runtime::Handle;
 
-use super::corpus::{Corpus, Reached};
+use super::corpus::Corpus;
 use super::error::ApiError;
 use super::flight::{Flight, FlightKey, Outcome};
 use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestGuard};
 use postdoc::scanners::{Input, Scanners};
 use scan::analysis::{Analysis, ModelResources, RequestPhase, Timeline};
 use scan::engine::{HopperRoute, ScanResult};
+use scan::server::locate::Reached;
 use scan::upload::{Origin, Uploader};
 
 /// Request-scoped traversal and storage behavior.
@@ -409,20 +410,6 @@ pub(super) fn index_verdict(
     }
 }
 
-/// Query the verdict index on a blocking thread: its getters read files.
-/// `None` when this process has no index.
-pub(super) async fn index_query<T: Send + 'static>(
-    query: impl FnOnce(&scan::lookup::Index) -> T + Send + 'static,
-) -> Option<T> {
-    match tokio::task::spawn_blocking(move || scan::lookup::global().map(query)).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::error!(error = %e, "verdict index query panicked");
-            None
-        }
-    }
-}
-
 /// Renew a verdict on hopper, so it outlives this process and this request: a
 /// caller that hangs up — or a proxy that gives up on a long run — finds the
 /// answer on its next lookup. Blocking: the upload queue is bounded.
@@ -755,7 +742,8 @@ fn offer_registry_fallback(
     let Some((corpus, runtime)) = corpus else {
         return HopperRoute::Suppress;
     };
-    let (reached, _source) = runtime.block_on(corpus.known_with_source(None, Some(purl)));
+    let (reached, _source) =
+        runtime.block_on(corpus.known_with_source(None, Some(purl), /* fresh = */ false));
     let Reached::Record(record) = reached else {
         return HopperRoute::Suppress;
     };

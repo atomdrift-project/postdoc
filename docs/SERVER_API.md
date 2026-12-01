@@ -219,11 +219,20 @@ gets one answer and a caller need not know two services exist. Without
       "sha256": "2cf24dba…",
       "severity": "hostile",
       "fires_at": 3,
+      "own_fires_at": 3,
       "reason": "Postinstall launches a reverse shell.",
       "findings": [{"id": "objectives/execution/shell/bash", "crit": 5}],
       "engine_version": "2.8.0",
+      "traits_version": "e9489",
+      "traits_at": "2026-07-30T12:00:00Z",
+      "feed": "supporter",
       "analyzed_at": "2026-08-01T00:00:00Z"
     }
+
+`own_fires_at` is the analysis's own level, before threat-feed citations
+tightened it into `fires_at`. `traits_version`, `traits_at` and `feed` name
+the rules behind the verdict, so a reader with rules of its own (`atomscan`
+asking Uplink) can tell whether its rules would reach the same answer.
 
 One package answers with one object; a repeated `purl` answers with a
 list, in the order asked. Every field is always present — `null` when
@@ -264,7 +273,9 @@ a 400 rather than a silent fall back.
 `Classification` uses, and independent of the caller's budget.
 
 Errors carry a stable code: `missing_package`, `invalid_purl`,
-`invalid_sha256`, `invalid_false_positive_budget`, `too_many_packages`.
+`invalid_sha256`, `invalid_url`, `invalid_false_positive_budget`, `too_many_packages`
+(413: more than 50, or more than one `url`), and `multiple_locators` (409: a
+request names artifacts one way — `purl`, `sha256` or `url`, never two).
 
 ### `POST /v1/analyze`
 
