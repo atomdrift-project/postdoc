@@ -37,9 +37,11 @@ if cmd=='ssh':
 if cmd=='git':
     if args[0]=='rev-parse': print('origin/main')
     sys.exit(0)
-if cmd=='make':
+if cmd=='uname':
+    print(os.environ.get('ROLLOUT_TEST_UNAME','Linux') if host=='queue' else 'Linux'); sys.exit(0)
+if cmd in ('make','gmake'):
     with (root/(host+'.calls')).open('a') as output:
-        output.write(json.dumps({'cwd':os.getcwd(),'args':args,'HOPPER':os.environ.get('HOPPER'),'URL':os.environ.get('URL'),'IDLE':os.environ.get('IDLE'),'BIND':os.environ.get('BIND')})+'\n')
+        output.write(json.dumps({'cwd':os.getcwd(),'make':cmd,'args':args,'HOPPER':os.environ.get('HOPPER'),'URL':os.environ.get('URL'),'IDLE':os.environ.get('IDLE'),'BIND':os.environ.get('BIND')})+'\n')
     if host=='queue' and os.environ.get('FAIL_QUEUE'): sys.exit(1)
     print('No changes; leaving service running'); sys.exit(0)
 if cmd=='curl':
@@ -71,7 +73,7 @@ class RolloutTests(unittest.TestCase):
             root = Path(temporary)
             commands = root / "bin"
             commands.mkdir()
-            for command in ("hostname", "ssh", "git", "make", "curl", "systemctl", "sc.exe"):
+            for command in ("hostname", "ssh", "git", "make", "gmake", "uname", "curl", "systemctl", "sc.exe"):
                 path = commands / command
                 path.write_text(MOCK)
                 path.chmod(0o755)
@@ -120,6 +122,7 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(calls["queue"][0]["cwd"].endswith("/hopper"))
         self.assertEqual(calls["queue"][0]["args"], ["deploy"])
+        self.assertEqual(calls["queue"][0]["make"], "make")
         self.assertEqual(calls["server"][0]["HOPPER"], "none")
         self.assertEqual(calls["server"][0]["IDLE"], "0")
         self.assertEqual(calls["server"][0]["BIND"], "127.0.0.1:50555")
@@ -132,6 +135,13 @@ class RolloutTests(unittest.TestCase):
         result, calls = self.exercise(worker={})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIsNone(calls["worker"][0]["URL"])
+
+    def test_freebsd_hopper_deploys_with_gnu_make(self):
+        # Hopper's Makefile is GNU make's; FreeBSD's `make` cannot parse it.
+        result, calls = self.exercise(ROLLOUT_TEST_UNAME="FreeBSD")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls["queue"][0]["make"], "gmake")
+        self.assertEqual(calls["queue"][0]["args"], ["deploy"])
 
     def test_hopper_failure_blocks_every_analysis_host(self):
         result, calls = self.exercise(fail=True)

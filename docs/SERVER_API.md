@@ -97,10 +97,14 @@ until it answers `ok`.
 
 Models and traits are refreshed once at startup — that is what a restart is
 for, and it is also what installs traits on a fresh host. `-u` forces the refresh even when the local copy looks
-current; `--no-update` (before the subcommand) skips it. If traits still cannot
-be resolved afterwards the server never reports ready: `/_/health` returns 503
-`failed` and the log names the path, rather than reporting healthy and failing
-every analysis.
+current; `--no-update` (before the subcommand) skips it. A traits refresh that
+fails, for any reason, stops the start: the process exits with the reason, so a
+rollout sees the host fail and its supervisor keeps retrying, rather than
+serving rules nobody deployed. A host meant to run on the rules it already has
+starts with `--no-update`. A models or filter refresh that fails is logged and
+ridden out on what is installed. If traits still cannot be resolved afterwards
+the server never reports ready: `/_/health` returns 503 `failed` and the log
+names the path, rather than reporting healthy and failing every analysis.
 
 ## Authentication
 

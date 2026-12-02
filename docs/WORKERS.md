@@ -29,7 +29,7 @@ start: `make scanners` installs them.
 | `--max-rss-gb`   | `0` (auto)       | RSS ceiling. Auto = 85 % of total system RAM. `-1` disables.             |
 | `--data-dir`     | none             | Local file root. When set, the worker reads files locally instead of fetching them; SHA-256 is verified before use. |
 | `--nice`         | `18`             | `nice(2)` value applied at startup. `0` leaves priority unchanged.       |
-| `--no-update`    | off              | Skip the startup model/traits `git pull`; run against on-disk rules.    |
+| `--no-update`    | off              | Skip the startup rules refresh; run against on-disk rules. Without it, a traits refresh that fails stops the worker from starting. |
 
 The same environment variables apply as for the server:
 `CLEAVE_TRAITS_DIR`, `CLEAVE_RAYON_THREADS`, `SCAN_MODELS_REPO`.

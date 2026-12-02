@@ -190,8 +190,8 @@ and the host keeps the one it has. A blank token stops the rollout before
 any host is touched. `TOKENS=` turns the refresh off. Hopper is sent none.
 
 Rollout's Hopper phase now connects to `HOPPER_NODE` (default `10.9.8.10`),
-updates `$HOME/hopper`, runs `make deploy`, and checks
-`HOPPER_HEALTH` (default `http://127.0.0.1:8081/healthz` on that host).
+updates `$HOME/hopper`, runs `make deploy` (`gmake` on FreeBSD), and checks
+`HOPPER_HEALTH` (default `http://127.0.0.1:8081/_/ready` on that host).
 Failure to connect, deploy, or become ready blocks all analysis hosts.
 `PHASES="workers servers"` explicitly skips queue deployment. No remote fleet
 rollout is performed by the regression tests.
@@ -494,6 +494,100 @@ hold the rollout. The summary table exits non-zero if any host is not `ok`.
 ad-hoc macOS launch, and the beamline pinned-query check that asks a known
 coordinate for a known verdict after a rollout. That last one is a genuinely
 good end-to-end proof and is worth adding back if you want it.
+
+## Server hardening
+
+```sh
+ssh HOST sh -s < scripts/harden-server.sh                               # stage 1
+ssh -p 32022 -o ControlPath=none HOST sh -s < scripts/harden-server.sh  # stage 2
+```
+
+`scripts/harden-server.sh` hardens a Debian, Ubuntu or Fedora host in two
+ways. It locks sshd down to public keys on port 32022, and it keeps every
+package up to date. Each run does the SSH stage first, so that change is in
+place before an update can start a reboot, then sets up updates. Both stages
+set up updates, and rerunning them changes nothing.
+
+### SSH
+
+This remediates pentest finding ATD-01-006, where scanner origins offered
+password authentication. The SSH part runs in two stages, one per run:
+
+1. **Over the usual port.** Opens tcp/32022 in SELinux (`ssh_port_t`) and in
+   firewalld or ufw, whichever is active, and adds a second listener that
+   accepts keys and nothing else. Port 22 behaves exactly as before.
+2. **Over port 32022**, on a fresh connection (`ControlPath=none` keeps a
+   multiplexed port-22 session from being reused). That login is the proof
+   that a key works for that account through sshd, SELinux and every firewall
+   in the path. Only then does the script close port 22, remove the firewall's
+   ssh rule, and make `AuthenticationMethods publickey` global. It also turns
+   off what rollout never uses: `AllowUsers` admits only the account that ran
+   stage 2 (root, or `client_8815_N` on the hosts that log in that way), which
+   shuts out the image's default user and its provider-injected keys;
+   `DisableForwarding yes` ends agent, TCP, X11 and socket forwarding; and
+   `PermitUserRC no` stops `~/.ssh/rc` from running at login. Rollout's
+   multiplexed sessions are not forwarding and keep working. The script will
+   not run this stage from a session on any other port, and a later run from
+   elsewhere leaves a finished host's drop-in alone.
+
+Any failure leaves port 22 open. Both stages are idempotent, and the script
+never undoes stage 2, so fix the cause and run it again. A firewall the script
+cannot see, such as the provider's, makes the second connection time out.
+Either open tcp/32022 there, or pick a port that firewall already admits and
+pass it as `SSH_PORT` on both runs:
+
+```sh
+ssh HOST SSH_PORT=8447 sh -s < scripts/harden-server.sh
+ssh -p 8447 -o ControlPath=none HOST SSH_PORT=8447 sh -s < scripts/harden-server.sh
+```
+
+A port that answers "connection refused" from outside, rather than timing out,
+is getting through. Once stage 2 is done, add `Port 32022`, or your
+`SSH_PORT`, to that host's entry in `~/.ssh/config`. Running stage 2 again as
+a different account moves `AllowUsers` to that account, so log in as the same
+one.
+
+Everything lives in `/etc/ssh/sshd_config.d/00-atomdrift-hardening.conf`. It
+sorts ahead of the distribution's drop-ins, and sshd keeps the first value it
+reads, which matters on Ubuntu, where cloud-init's `50-cloud-init.conf` enables
+passwords. Each change must pass `sshd -t`, then show the intended ports and
+auth methods in `sshd -T` for both the login user and root. After the reload,
+sshd must be listening on every intended port. Otherwise the previous drop-in
+is restored. Ubuntu 24.04 listens through `ssh.socket`, so the script restarts
+the socket there; sessions survive the restart.
+
+The script needs systemd and root or sudo. It reads `SSH_CONNECTION` before it
+elevates, so run it as `sh`, not under `sudo`: sudo hides the session's port and
+the script would only ever repeat stage 1. Restricting ingress to management
+networks, the finding's other recommendation, is a provider firewall change
+and is not done here.
+
+### Updates
+
+Packages update hourly, and the host reboots when an update needs it. 7-Zip,
+UPX and innoextract come from distribution packages (`deploy-deps.sh`), so
+their security fixes arrive this way too, without a deploy. Pentest finding
+ATD-01-003 concerned outdated 7-Zip builds.
+
+Each run refreshes package metadata first, then installs every stable update:
+
+- **Debian and Ubuntu:** `unattended-upgrades` over the security and
+  `-updates` pockets. `APT::Periodic::Unattended-Upgrade "always"` lets the
+  timer set the pace; otherwise `apt.systemd.daily` skips any run within a day
+  of the last. `needrestart` restarts services still running a replaced
+  library, such as OpenSSL or glibc, and a new kernel reboots the host at the
+  end of the run.
+- **Fedora:** dnf automatic (`dnf5-plugin-automatic` on Fedora 41 and later)
+  installs every update, because Fedora's security tagging is unreliable. With
+  `reboot = when-needed`, the host reboots five minutes after dnf says an
+  update needs it.
+
+Each host runs at its own minute past the hour, from a hash of its hostname,
+so servers reboot minutes apart, not together. The script prints the minute.
+Moving a timer's schedule can make it fire right away, so the first update,
+and a reboot, may follow within minutes of running the script. On apt hosts
+the script also sets `DPkg::Lock::Timeout "300"`, so a rollout's
+`apt-get install` waits out an upgrade instead of failing on the dpkg lock.
 
 ## Other platforms
 

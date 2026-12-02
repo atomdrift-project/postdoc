@@ -32,7 +32,7 @@
 #   SKIP          space-separated hosts to leave alone
 #   PHASES        which of `hopper workers servers` to run    (default all)
 #   HOPPER_NODE   SSH host for Hopper (default 10.9.8.10)
-#   HOPPER_HEALTH Hopper health URL on that host (default http://127.0.0.1:8081/healthz)
+#   HOPPER_HEALTH Hopper health URL on that host (default http://127.0.0.1:8081/_/ready)
 #   URL           explicit Hopper override; otherwise each host's named address, else the default
 #   HOPPER_DASH   hopper's dashboard, whose /workers.json is the roster
 #                 (default http://$HOPPER_NODE:8082)
@@ -57,7 +57,7 @@ SKIP="${SKIP:-}"
 PHASES="${PHASES:-hopper workers servers}"
 URL="${URL:-}"
 HOPPER_NODE="${HOPPER_NODE:-10.9.8.10}"
-HOPPER_HEALTH="${HOPPER_HEALTH:-http://127.0.0.1:8081/healthz}"
+HOPPER_HEALTH="${HOPPER_HEALTH:-http://127.0.0.1:8081/_/ready}"
 HOPPER_DASH="${HOPPER_DASH:-http://$HOPPER_NODE:8082}"
 TIMEOUT="${TIMEOUT:-1800}"
 HEALTH_ADDR="${HEALTH_ADDR:-}"
@@ -201,11 +201,23 @@ remote_script() {
 set -eu
 cd "$HOME/hopper" || exit 90
 git pull --ff-only
-make deploy
+# Hopper's Makefile is GNU make's, as postdoc's is: on FreeBSD that is `gmake`,
+# and `make` is BSD make, which cannot parse it. FreeBSD's base system has
+# `fetch` rather than curl, so the readiness probe uses whichever is there.
+mk=make
+[ "$(uname -s)" != FreeBSD ] || mk=gmake
+$mk deploy
+probe() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 5 "$1" >/dev/null
+    else
+        fetch -q -T 5 -o /dev/null "$1"
+    fi
+}
 # A fresh TCP request must work before any analysis host is redeployed.
 waited=0
 while [ "$waited" -lt 300 ]; do
-    if curl -fsS --max-time 5 "$ROLLOUT_HOPPER_HEALTH" >/dev/null; then exit 0; fi
+    if probe "$ROLLOUT_HOPPER_HEALTH"; then exit 0; fi
     sleep 2
     waited=$((waited + 2))
 done
