@@ -4360,6 +4360,10 @@ async fn run_job(
                 deps_for_upload: true,
                 upload: true,
                 cpu_lease,
+                // No whale slot: a refusal here has no other host to go to,
+                // and the cleave gate and memory admission above already
+                // bound what runs.
+                background: true,
                 ..scan::analysis::Analysis::new(&label, &resources, shared.slow_rule_ms)
             };
             // The third-party scanners read the same bytes, after scan, so
@@ -5052,6 +5056,28 @@ const MAX_LLM_INPUT_BODY: usize = 16 << 20;
 /// costs a tail this long at most; the input is best effort.
 const LLM_INPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Deadline for one payload download, in place of the client's 120 s. Hopper
+/// serves the whole fleet's downloads from one host, so a stream's share
+/// shrinks as more of them run at once: at 120 s a payload needed over 1 MB/s
+/// per 128 MiB, and on 2026-12-03 thousands of large ones missed it and
+/// started over from zero. Under hopper's own ten-minute cut of a file
+/// response.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(360);
+
+/// The longest a download's body may go without a byte. What the short
+/// deadline used to catch, a hopper that has stopped sending, without also
+/// ending a slow stream that is still moving.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
+
+/// The next chunk of a download's body, `None` at its end, or an error once
+/// `stall` passes without one.
+async fn next_chunk(resp: &mut reqwest::Response, stall: Duration) -> Result<Option<bytes::Bytes>> {
+    match tokio::time::timeout(stall, resp.chunk()).await {
+        Ok(chunk) => Ok(chunk?),
+        Err(_) => anyhow::bail!("stalled: no bytes for {} s", stall.as_secs()),
+    }
+}
+
 /// Written out so the bearer token can never reach a log line or a panic
 /// message through a `{:?}`.
 impl std::fmt::Debug for Hopper {
@@ -5510,9 +5536,12 @@ impl Hopper {
             .and_then(|len| usize::try_from(len).ok())
             .unwrap_or(0);
         let mut buf = Vec::with_capacity(capacity);
-        while let Some(chunk) = resp.chunk().await.with_context(|| {
-            format!("download body failed: path={path} sha256={sha256} url={url}")
-        })? {
+        while let Some(chunk) = next_chunk(&mut resp, DOWNLOAD_STALL)
+            .await
+            .with_context(|| {
+                format!("download body failed: path={path} sha256={sha256} url={url}")
+            })?
+        {
             if buf.len() as u64 + chunk.len() as u64 > body_limit {
                 anyhow::bail!(
                     "{DOWNLOAD_LIMIT_EXCEEDED}: body exceeds {body_limit} bytes: path={path} sha256={sha256} url={url}",
@@ -5597,9 +5626,12 @@ impl Hopper {
 
         let mut written: u64 = 0;
         let mut hasher = Sha256::new();
-        while let Some(chunk) = resp.chunk().await.with_context(|| {
-            format!("download body failed: path={path} sha256={sha256} url={url}")
-        })? {
+        while let Some(chunk) = next_chunk(&mut resp, DOWNLOAD_STALL)
+            .await
+            .with_context(|| {
+                format!("download body failed: path={path} sha256={sha256} url={url}")
+            })?
+        {
             written += chunk.len() as u64;
             if written > MAX_JOB_BYTES {
                 anyhow::bail!(
@@ -5640,10 +5672,12 @@ impl Hopper {
     ) -> Result<(reqwest::Response, &'static str)> {
         let url = self.url(["v1", "files", sha256]);
         tracing::debug!(sha256 = %sha256, url = %url, "downloading via /v1/files/");
-        let resp =
-            self.get(url.clone()).send().await.with_context(|| {
-                format!("download failed: path={path} sha256={sha256} url={url}")
-            })?;
+        let resp = self
+            .get(url.clone())
+            .timeout(DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .with_context(|| format!("download failed: path={path} sha256={sha256} url={url}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = error_excerpt(resp).await;
@@ -7403,6 +7437,38 @@ mod tests {
             .to_string();
         assert!(err.contains("sha256 mismatch"), "{err}");
         assert!(err.contains(&sha256_hex(PAYLOAD)), "{err}");
+        server.await.unwrap();
+    }
+
+    /// A body that stops arriving ends the download at the stall limit, and
+    /// the bytes sent before it stopped still arrive.
+    #[tokio::test]
+    async fn next_chunk_gives_up_on_a_stalled_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_target(&mut stream).await;
+            // Promise ten bytes, send four, and keep the connection open.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf")
+                .await;
+            let _ = stream.flush().await;
+            let _ = held.await;
+        });
+        let (mut resp, _) = test_hopper(&format!("http://{addr}"))
+            .download_response(&sha256_hex(b"stalled"), "incoming/sample.bin")
+            .await
+            .unwrap();
+        let first = next_chunk(&mut resp, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(first.as_deref(), Some(&b"half"[..]));
+        let err = next_chunk(&mut resp, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stalled"), "{err}");
+        drop(release);
         server.await.unwrap();
     }
 
