@@ -27,8 +27,8 @@ Nothing else is supported, and the Makefile says so rather than guessing.
 
 | Setting          | Default                                                                                 | Used for |
 |------------------|-----------------------------------------------------------------------------------------|----------|
-| `HOPPER`         | `http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.org`               | every write; every read first |
-| `HOPPER_REPLICA` | `http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.org`        | a server's reads, when no primary answers |
+| `HOPPER`         | `http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.net`               | every write; every read first |
+| `HOPPER_REPLICA` | `http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.net`        | a server's reads, when no primary answers |
 
 Each list names one hopper several ways; at startup postdoc uses the first
 address that answers in its role, and skips one that says it is the other.

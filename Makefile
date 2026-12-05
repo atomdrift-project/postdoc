@@ -38,8 +38,8 @@ LLM_MODEL ?=
 # so list the most widely reachable last. Reads fall back to a replica only when
 # no primary answers. URL= overrides HOPPER; HOPPER=none disables hopper for a
 # server.
-HOPPER ?= http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.org
-HOPPER_REPLICA ?= http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.org
+HOPPER ?= http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.net
+HOPPER_REPLICA ?= http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.net
 HOPPER_URL = $(if $(strip $(URL)),$(URL),$(HOPPER))
 # The addresses named on the command line or in the environment rather than
 # defaulted. Only those are saved in a host's deploy manifest, so a rollout
