@@ -35,10 +35,12 @@ pub(super) struct RequestFollow {
 /// What a flight's leader analyzes.
 pub(super) enum Job {
     /// Bytes a caller uploaded (`/v1/analyze`), analyzed where they are.
-    /// `filename` is the sanitized name cleave types them by.
+    /// `filename` is the sanitized name cleave types them by, and `source_url`
+    /// is an optional observed provenance URL recorded in hopper's `fetch.url`.
     Bytes {
         filename: String,
         bytes: bytes::Bytes,
+        source_url: Option<String>,
     },
     /// A package, fetched with its registry record.
     Purl(String),
@@ -225,9 +227,18 @@ impl Leader {
                 .as_deref()
                 .map(|uploader| (uploader, origin.as_ref()));
             match job {
-                Job::Bytes { filename, bytes } => {
-                    classify_upload(&filename, bytes, analysis, hopper, &scanners)
-                }
+                Job::Bytes {
+                    filename,
+                    bytes,
+                    source_url,
+                } => classify_upload(
+                    &filename,
+                    bytes,
+                    source_url.as_deref(),
+                    analysis,
+                    hopper,
+                    &scanners,
+                ),
                 Job::Purl(purl) => classify_purl(
                     &purl,
                     analysis,
@@ -498,6 +509,7 @@ fn renew(
 fn classify_upload(
     filename: &str,
     bytes: bytes::Bytes,
+    source_url: Option<&str>,
     template: Analysis<'_>,
     hopper: Option<(&Uploader, Option<&Origin>)>,
     scanners: &Scanners,
@@ -525,7 +537,7 @@ fn classify_upload(
         });
     }
     if let (Some((uploader, origin)), Some(bytes)) = (hopper, kept)
-        && let Some(artifact) = upload_artifact(filename, &result.sha256, bytes.len())
+        && let Some(artifact) = upload_artifact(filename, &result.sha256, bytes.len(), source_url)
         && let Err(error) = timed(phase, "hopper:offer", || {
             uploader.submit_artifact_bytes_durable(artifact, &bytes, origin)
         })
@@ -555,19 +567,22 @@ fn timed<T>(phase: Option<&RequestPhase>, part: &'static str, work: impl FnOnce(
 /// The hopper offer for `size` uploaded bytes named `filename`, before the
 /// bytes are attached. There is never a file behind the name — the caller
 /// hands the bytes to [`Uploader::submit_artifact_bytes_durable`] — and an
-/// upload claims no provenance, so there is exactly one artifact or none.
+/// optional `source_url` records where the bytes were observed in hopper's
+/// `fetch.url`.
 pub(super) fn upload_artifact(
     filename: &str,
     sha256: &str,
     size: usize,
+    source_url: Option<&str>,
 ) -> Option<scan::upload::UploadArtifact> {
-    scan::engine::collect_upload_artifacts(
+    scan::engine::collect_upload_artifacts_with_source_url(
         Path::new(filename),
         sha256,
         size as u64,
         scan::engine::upload_collector(),
         None,
         None,
+        source_url,
     )
     .into_iter()
     .next()
@@ -951,11 +966,18 @@ mod tests {
     #[test]
     fn an_upload_is_offered_under_its_name() {
         let sha = "ab".repeat(32);
-        let artifact = upload_artifact("left-pad-1.3.0.tgz", &sha, 5).expect("artifact");
+        let artifact = upload_artifact("left-pad-1.3.0.tgz", &sha, 5, None).expect("artifact");
         assert_eq!(artifact.filename, "left-pad-1.3.0.tgz");
         assert_eq!(artifact.sha256, sha);
         assert_eq!(artifact.size, 5);
         assert!(!artifact.backfill, "a bare upload claims no provenance");
+
+        let with_url = upload_artifact("dhpcd", &sha, 5, Some("scp://192.42.116.18/bin/dhpcd"))
+            .expect("artifact with source_url");
+        assert!(with_url.backfill, "a provenance URL is worth backfilling");
+        let sidecar: serde_json::Value =
+            serde_json::from_slice(&with_url.sidecar).expect("sidecar json");
+        assert_eq!(sidecar["fetch"]["url"], "scp://192.42.116.18/bin/dhpcd");
     }
 
     /// Who asked is staged with the bytes and sent with their upload, so
@@ -1014,7 +1036,7 @@ mod tests {
 
         let uploader = Uploader::new(&base, "postdoc-test".into());
         let sha = "ab".repeat(32);
-        let artifact = upload_artifact("left-pad-1.3.0.tgz", &sha, 5).expect("artifact");
+        let artifact = upload_artifact("left-pad-1.3.0.tgz", &sha, 5, None).expect("artifact");
         let origin = Origin::from_request(None, Some("poppy/1 (+https://example.test)"));
         uploader
             .submit_artifact_bytes_durable(artifact, b"hello", origin.as_ref())

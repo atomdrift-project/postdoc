@@ -23,6 +23,7 @@ use scan::server::decision;
 use scan::server::decision::V1Decision;
 use scan::server::locate::{
     Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, valid_http_url,
+    valid_upload_source_url,
 };
 use scan::upload::Origin;
 
@@ -299,10 +300,10 @@ impl V1Analyze {
             [] => None,
             [url] => {
                 let url = url.trim();
-                if !valid_http_url(url) {
+                if !valid_upload_source_url(url) {
                     return Err(reject(
                         "invalid_url",
-                        "url must be an absolute http or https URL.",
+                        "url must be an absolute http, https, ftp, scp, or sftp URL with no credentials.",
                     ));
                 }
                 Some(url.to_owned())
@@ -423,13 +424,6 @@ pub(super) async fn v1_analyze(
             )
             .v1();
         }
-        if req.url.is_some() {
-            return ApiError::bad_request(
-                "url_with_body",
-                "Use either an exact url or an uploaded artifact, not both.",
-            )
-            .v1();
-        }
         let filename = headers.get("x-filename").and_then(|v| v.to_str().ok());
         return analyze_bytes(&state, &req, filename, bytes, sha).await;
     }
@@ -437,6 +431,13 @@ pub(super) async fn v1_analyze(
         return refresh(&state, &req).await;
     }
     if let Some(url) = req.url.clone() {
+        if !valid_http_url(&url) {
+            return ApiError::bad_request(
+                "invalid_url",
+                "url must be an absolute http or https URL.",
+            )
+            .v1();
+        }
         return analyze_url(&state, &req, url).await;
     }
     if req.purl.is_some() {
@@ -587,12 +588,24 @@ async fn analyze_bytes(
         state.config.fetch.selection_bits(),
     ));
     if attachment.leads() {
-        tracing::info!(id = request_id, sha256 = %sha, size_bytes = bytes.len(), filename = %filename, origin = req.origin.as_ref().map(Origin::as_str), "--> POST /v1/analyze (bytes)");
+        tracing::info!(
+            id = request_id,
+            sha256 = %sha,
+            size_bytes = bytes.len(),
+            filename = %filename,
+            url = req.url.as_deref(),
+            origin = req.origin.as_ref().map(Origin::as_str),
+            "--> POST /v1/analyze (bytes)"
+        );
         analyze::lead(
             state,
             request_id,
             attachment.flight(),
-            Job::Bytes { filename, bytes },
+            Job::Bytes {
+                filename,
+                bytes,
+                source_url: req.url.clone(),
+            },
             req.follow,
             req.origin.clone(),
         );
@@ -610,7 +623,7 @@ fn repair(state: &AppState, req: &V1Analyze, filename: &str, sha: &str, bytes: b
     let Some(uploader) = state.uploader.clone() else {
         return;
     };
-    let (request_id, origin) = (req.request_id, req.origin.clone());
+    let (request_id, origin, source_url) = (req.request_id, req.origin.clone(), req.url.clone());
     let Ok(permit) = Arc::clone(&state.repairs).try_acquire_owned() else {
         tracing::debug!(id = request_id, sha256 = %sha, "repair skipped: enough already in flight");
         return;
@@ -619,7 +632,9 @@ fn repair(state: &AppState, req: &V1Analyze, filename: &str, sha: &str, bytes: b
     state.tasks.spawn(async move {
         let _ = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let Some(artifact) = analyze::upload_artifact(&filename, &sha, bytes.len()) else {
+            let Some(artifact) =
+                analyze::upload_artifact(&filename, &sha, bytes.len(), source_url.as_deref())
+            else {
                 return;
             };
             match uploader.submit_artifact_bytes_durable(artifact, &bytes, origin.as_ref()) {
@@ -1783,6 +1798,50 @@ mod tests {
             anyhow::bail!("a digest and a purl were accepted");
         };
         assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    /// Analyze accepts http, https, ftp, scp, and sftp provenance URLs with
+    /// uploaded bytes, rejects credentials, and still requires http/https for
+    /// body-less URL fetches.
+    #[tokio::test]
+    async fn upload_source_urls_are_accepted_and_bodyless_non_http_refused() -> anyhow::Result<()> {
+        let (_router, state) = super::super::assemble(super::super::ServerConfig::default())?;
+        for raw in [
+            "http://113.94.58.151:7431/i",
+            "https://example.com/drop.elf",
+            "ftp://198.51.100.2/pub/bot",
+            "scp://192.42.116.18/bin/dhpcd",
+            "sftp://192.42.116.18/var/tmp/dota3.tar.gz",
+        ] {
+            let qs = format!(
+                "url={}",
+                form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>()
+            );
+            let parsed = V1Analyze::parse(&state, 1, V1LookupQuery::parse(Some(&qs)), None);
+            assert!(parsed.is_ok(), "provenance url {raw} was refused");
+        }
+        // Credentials in provenance URLs are still rejected.
+        let creds = V1LookupQuery::parse(Some(
+            "url=scp%3A%2F%2Froot%3Apw%40192.42.116.18%2Fbin%2Fdhpcd",
+        ));
+        let Err(refusal) = V1Analyze::parse(&state, 1, creds, None) else {
+            anyhow::bail!("url with credentials was accepted");
+        };
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+
+        // Without an upload body, non-http(s) URLs are refused with invalid_url.
+        let resp = v1_analyze(
+            State(Arc::clone(&state)),
+            Extension(RequestId(1)),
+            axum::extract::RawQuery(Some(
+                "url=scp%3A%2F%2F192.42.116.18%2Fbin%2Fdhpcd".into(),
+            )),
+            HeaderMap::new(),
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         Ok(())
     }
 }
