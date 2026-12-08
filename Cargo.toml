@@ -1,6 +1,6 @@
 [package]
 name = "postdoc"
-version = "0.9.9.9"
+version = "0.9.10"
 edition = "2024"
 default-run = "postdoc"
 rust-version = "1.97"
