@@ -303,7 +303,7 @@ impl V1Analyze {
                 if !valid_upload_source_url(url) {
                     return Err(reject(
                         "invalid_url",
-                        "url must be an absolute http, https, ftp, scp, or sftp URL with no credentials.",
+                        "url must be an absolute http, https, ftp, scp, sftp, or tcp URL with no credentials.",
                     ));
                 }
                 Some(url.to_owned())
@@ -1801,7 +1801,7 @@ mod tests {
         Ok(())
     }
 
-    /// Analyze accepts http, https, ftp, scp, and sftp provenance URLs with
+    /// Analyze accepts http, https, ftp, scp, sftp, and tcp provenance URLs with
     /// uploaded bytes, rejects credentials, and still requires http/https for
     /// body-less URL fetches.
     #[tokio::test]
@@ -1813,6 +1813,7 @@ mod tests {
             "ftp://198.51.100.2/pub/bot",
             "scp://192.42.116.18/bin/dhpcd",
             "sftp://192.42.116.18/var/tmp/dota3.tar.gz",
+            "tcp://185.221.64.112:4545",
         ] {
             let qs = format!(
                 "url={}",

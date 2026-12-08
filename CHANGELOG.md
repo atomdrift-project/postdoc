@@ -2,6 +2,40 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.9.10 (2026-12-09)
+
+### Security
+
+- Breaking: mixing locator kinds now gets `409`; lookups could pin one artifact's verdict on another's name.
+- Stop echoing an upload's unverified `purl`, which let arbitrary bytes pose as a reputable package.
+- Never file a re-analyzed upload's lower grade; a harmless filename could whitewash known malware.
+
+### Features
+
+- Breaking: servers and workers refuse to start when traits cannot refresh; `--no-update` runs installed rules.
+- Breaking: reviews now shape verdicts, including a new `dual-use` severity that is always allowed.
+- Breaking: the suspicious band now scales with your false-positive budget instead of stopping at 3000.
+- Decisions now carry review label, traits version and date, and a `schema` number.
+- Uploads may name their source in `url`, including FTP, SCP and SFTP, and hopper records it.
+- Deploy to macOS under launchd, with the same make targets as Linux and FreeBSD.
+- Breaking: rollout overwrites each host's rules and LLM tokens with yours; empty `TOKENS` stops it.
+- Hopper can list analyzable samples with `postdoc iter-files`, so it needs no separate cleave binary.
+- Harden Debian, Ubuntu or Fedora hosts with `harden-server.sh`: key-only SSH on port 32022, hourly updates, reboots.
+- Deploys now default to the public hopper at atomdrift.net, not atomdrift.org.
+
+### Fixes
+
+- Answer unavailable, not unanalyzed, when hopper refuses a query or returns a record for other bytes.
+- Stop filing verdicts on registry metadata under the real artifact's digest.
+- Ask hopper about digests and single lookups, instead of taking the known-good filter's word.
+- Send `fresh=1` on to hopper, so a lagging replica no longer answers it.
+- Breaking: refuse URLs carrying credentials, which were headed for logs and provenance records.
+- Workers analyze large payloads instead of failing them whenever the big-job slots are full.
+- Give slow downloads six minutes, and abort only those that stall for sixty seconds.
+- Count remaining commit on Windows when admitting work, since free RAM alone overstates headroom.
+- Restart the Windows service when NSSM itself dies, instead of leaving it stopped.
+- Rollout probes hopper's `/_/ready` route and builds hopper with gmake on FreeBSD.
+
 ## 0.9.7 (2026-11-28)
 
 ### Features

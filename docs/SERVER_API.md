@@ -16,11 +16,12 @@ The defaults are deliberate. Override them only when you have a reason.
 | Flag             | Default            | Meaning                                                    |
 | ---------------- | ------------------ | ---------------------------------------------------------- |
 | `--bind`         | `127.0.0.1:49999`  | Listen address.                                            |
-| `--workers`      | physical performance-core count (min 2) | Hard cap on concurrent analyses. Excess requests get 503. |
+| `--workers`      | three per physical core | Hard cap on concurrent analyses. Excess requests get 429. |
 | `--max-size-mb`  | `1024`             | Per-request upload limit.                                  |
 | `--max-rss-gb`   | `0` (auto)         | RSS ceiling. `0` reads the cgroup signal. `-1` disables.   |
 | `--allow-cidr`   | none               | Extra CIDR networks allowed beyond loopback.               |
 | `--token-file`   | none               | File holding the required bearer token. See below.         |
+| `--analysis-timeout` | `0` (off)      | Per-request analysis budget in seconds.                    |
 | `--hopper`       | none               | The primary hopper's address(es), in preference order; the first that answers as the primary at startup is used. Every analyzed result is renewed on its `/v1/work/result`. Needs a hopper token; see below. |
 | `--hopper-replica` | none             | Replica address(es), chosen the same way. Lookups fall back to it only when the primary does not answer. |
 | `--idle-worker-slots` | on when `--hopper` is set | Runs a companion `postdoc worker` process that claims hopper queue work, frozen by the kernel for the whole of every analysis request except promoter's (by `Atomdrift-Origin`, else User-Agent), which is background work. Any non-zero value enables it; `0` disables. |
@@ -91,9 +92,8 @@ download (overlapped), `whale:lane` the wait for a big-whale slot,
 `cleave:analyze` the analysis proper, `classify:report` features, model and
 dependency follow-up.
 
-The listener binds before the model is loaded. While loading, every
-route returns 503 with `{"error":"server starting"}`. Poll `/_/health`
-until it answers `ok`.
+The listener binds before the model is loaded. While loading, an analysis
+gets 503 with code `starting`. Poll `/_/health` until it answers `ok`.
 
 Models and traits are refreshed once at startup — that is what a restart is
 for, and it is also what installs traits on a fresh host. `-u` forces the refresh even when the local copy looks
@@ -226,11 +226,11 @@ gets one answer and a caller need not know two services exist. Without
       "reason": "Postinstall launches a reverse shell.",
       "label": null,
       "findings": [{"id": "objectives/execution/shell/bash", "crit": 5}],
-      "engine_version": "2.8.0",
+      "engine_version": "3.0.0",
       "traits_version": "e9489",
       "traits_at": "2026-07-30T12:00:00Z",
       "analyzed_at": "2026-08-01T00:00:00Z",
-      "schema": 2
+      "schema": 3
     }
 
 `fires_at` is the level; `label` (a review's ruling) and `findings` say why,
@@ -238,6 +238,12 @@ with outside evidence as `intel/` findings. `traits_version` and `traits_at`
 name the rules behind the verdict and when they were written, so a reader
 with rules of its own (`atomscan` asking Uplink) can tell whether its rules
 would reach the same answer, or are older.
+
+`schema` is the version of the decision's shape, `3` today. From 2 on it
+changes only by adding a field or a value. In 3, a finding says where a rule
+matched (`file`, `off`, `line`), never what, and `reason` is only the
+interpreting model's sentence. See scan's `docs/SERVER_API.md` for the finding
+fields.
 
 One package answers with one object; a repeated `purl` answers with a
 list, in the order asked. Every field is always present — `null` when
@@ -274,8 +280,15 @@ retuned deploy moves with it. `decision` is `block` when `fires_at` is
 at or below it. A budget that is not a whole number from 0 to 65535 is
 a 400 rather than a silent fall back.
 
-`severity` is `benign`, `suspicious` or `hostile` — the same grades
-`Classification` uses, and independent of the caller's budget.
+`severity` is read against the same budget; see [Thresholds](#thresholds). It
+is `benign`, `suspicious`, `hostile` or `dual-use`, and `null` when there is no
+verdict.
+
+`label` is a person's ruling on these exact bytes, `null` when no review
+settled them: `good`, `bad` or `dual-use`. A dual-use artifact answers
+`severity: "dual-use"` and is never a `block`. One exception: a
+`good` ruling on bytes that two or more distinct hostile rules still match is
+held at `severity: "suspicious"`, and still allowed.
 
 Errors carry a stable code: `missing_package`, `invalid_purl`,
 `invalid_sha256`, `invalid_url`, `invalid_false_positive_budget`, `too_many_packages`
@@ -286,12 +299,14 @@ request names artifacts one way — `purl`, `sha256` or `url`, never two).
 
 Analyze a package and answer with a decision.
 
-    POST /v1/analyze                  {"purl": "pkg:npm/evil@1.0.0"}
-    POST /v1/analyze?false_positive_budget=25
+    POST /v1/analyze?purl=pkg:npm/evil@1.0.0
+    POST /v1/analyze?purl=pkg:npm/evil@1.0.0&false_positive_budget=25
+    POST /v1/analyze?url=https://example.com/app.tgz
+    POST /v1/analyze?sha256=<64hex>&refresh=1
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&force=1
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&follow=none
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&follow=dependencies,references
-    POST /v1/analyze                  <the artifact, any other content type>
+    POST /v1/analyze                  <the artifact as the body>
 
 A named package is looked up before anything is analyzed, exactly the way
 `GET /v1/lookup` resolves it — same normalization, same index-then-corpus order,
@@ -317,24 +332,33 @@ manifest and lockfile declarations, `references` follows packages and URLs
 named by install/download commands, `ci-actions` follows third-party CI actions
 and implies dependencies, `all` selects every category, and `none` follows
 nothing. Values may be comma-separated or repeated. Omitting `follow` uses the
-server's configured policy. An explicit `follow` selection replaces the
-configured categories after validation; the server's depth, size, and fan-out
-limits still apply.
+server's configured policy. An explicit selection may only narrow that policy:
+naming a category the server does not follow is a `400 follow_not_allowed`.
+The server's depth, size, and fan-out limits still apply.
 
-An explicit policy that differs from the server default bypasses the local
-index and Hopper, gets its own single-flight key, and is not indexed or uploaded
-afterward. Policy changes can change the verdict, so such a result cannot safely
-replace the deployment's canonical answer.
+A request under any policy may be answered from a verdict already held, and
+every analysis is filed whatever policy produced it. Pass `force=1` to analyze
+under exactly the requested policy. Requests under different policies never
+share an in-flight analysis. `X-Scan-Follow` names the policy an analysis ran
+under.
 
-An `application/json` body names a package; anything else is the artifact
-itself, analyzed in memory under the digest of its bytes. An upload is always
-analyzed: it is a request about *those bytes*, and a `?purl=` sent with it names
-provenance rather than the artifact in hand. The digest is the
-identity, so two callers uploading one artifact share a single analysis exactly
-as two naming one PURL do — and `?purl=` may still accompany the bytes, which
-grafts the registry provenance onto the report. `X-Filename` names the upload so
-cleave can type it by extension; without one it is typed by content. The upload
-is bounded by `--max-size-mb`, and an empty body is a 400.
+Any non-empty body is the artifact itself, whatever its content type, analyzed
+in memory under the digest of its bytes. A verdict already held for that digest
+answers immediately; `force=1` analyzes anyway. Two callers uploading one
+artifact share a single analysis. `X-Filename` names the upload so cleave can
+type it by extension; without one it is typed by content. The upload is bounded
+by `--max-size-mb`.
+
+A body may come with one `?url=` or one `?purl=`, never both. Either is the
+caller's unverified claim about where the bytes came from: it does not name the
+artifact, and the answer is looked up by digest alone. A `?url=` sent with a
+body is filed in hopper as the source of the bytes. It must be an `http`,
+`https`, `ftp`, `scp` or `sftp` URL with a host, no credentials and at most
+2048 bytes. Without a body, `?url=` is fetched and must be `http` or `https`.
+
+`?sha256=…&refresh=1` reconciles one digest with hopper. The local index
+answers first, then hopper's verdict if it came from the same traits; otherwise
+the sample is fetched from hopper and analyzed here.
 
 The reply is newline-delimited JSON: progress while the run is going,
 then the decision. Read lines until one carries `decision`.
@@ -370,8 +394,8 @@ than starting a second one.
 
 ### `GET /v1/status`
 
-`?sha256=…`, `?purl=…`, or both. Where an analysis of this artifact
-stands, without starting one:
+`?sha256=…`, `?purl=…` or `?url=…`; `sha256` may accompany either of the
+others. Where an analysis of this artifact stands, without starting one:
 
 | state | meaning |
 | --- | --- |
@@ -381,9 +405,8 @@ stands, without starting one:
 
 For the caller whose connection did not survive the analysis. A proxy
 that gives up at its own ceiling leaves the run going here, but from
-outside a run in progress and a run that never started are both
-`404 unknown sample` on `/lookup` — and confusing them means paying for
-a twenty-minute analysis twice. A caller that reconnects asks here
+outside, a run in progress looks like one that never started — and
+confusing them means paying for a twenty-minute analysis twice. A caller that reconnects asks here
 first and sends the retry to whichever worker answers `running`, which
 attaches it to the run already going rather than starting another.
 
@@ -395,11 +418,11 @@ dispatched, their connection died, and this says `unknown` — and
 reporting it would mean keeping a record of every run that ever ended
 in order to tell a caller something they already know.
 
-`/lookup` carries the same signal on a miss: an `analyzing` object
-appears beside `bloom` when a run for that key is live, so a caller
-already making that request needs no second one.
+`complete` is found by digest or PURL only, so a `url` alone reports `running`
+or `unknown`.
 
-400 for a malformed digest, an unparseable PURL, or no key at all.
+400 for a malformed digest, PURL or URL, both `purl` and `url`, or no key at
+all.
 
 ### `GET /_/health`
 
@@ -449,14 +472,17 @@ failing every fetch in two seconds looks idle and fast.
 
 | Code | Cause                                                                   |
 | ---- | ----------------------------------------------------------------------- |
-| 400  | Malformed request: query, locator, or body.                             |
+| 400  | Malformed request: query, locator, or body; or a `follow` wider than the server's. |
 | 401  | Missing or invalid bearer token (`--token-file`).                       |
 | 403  | Peer address outside loopback and every `--allow-cidr`.                 |
+| 409  | Two kinds of locator in one request (`multiple_locators`).              |
 | 413  | Body exceeds `--max-size-mb`, or a fetched artifact exceeds the fetch limit (`too_large`). |
 | 415  | Unsupported file, archive, or compression format.                       |
 | 422  | Corrupt, truncated, encrypted-without-password, depth or count limit (`invalid_artifact`); or the artifact's source refused it — 403, 404, 410, a non-public address (`unretrievable`). |
+| 429  | At capacity (`at_capacity`).                                            |
 | 500  | Internal error.                                                         |
-| 503  | Starting, failed, overloaded, or at capacity; or the artifact's source is down, slow, throttling or failing (`fetch_unavailable`) — retry elsewhere. |
+| 502  | Hopper served bytes that do not match the digest (`sample_digest_mismatch`). |
+| 503  | Starting, failed, or overloaded; hopper cannot serve a `refresh`; or the artifact's source is down, slow, throttling or failing (`fetch_unavailable`) — retry elsewhere. |
 | 504  | Analysis exceeded the per-request watchdog.                             |
 
 `/v1/analyze` and `/v1/lookup` also set `X-Total-Ms` and `X-Scan-Source` on the response.
@@ -470,9 +496,11 @@ then cancels the analyses still running (a streamed caller gets `unavailable`)
 and closes what remains 15s later. A connection that sends no request header
 within 30s is closed; at most 1024 are served at once.
 
-Errors share a single shape:
+`/v1/lookup` and `/v1/analyze` errors carry a stable code:
 
-    { "error": "string", "detail": "optional chain" }
+    {"error": {"code": "invalid_purl", "message": "not a package URL"}}
+
+`/v1/status` and access refusals answer `{"error": "string"}`.
 
 ## Logging
 
@@ -569,8 +597,7 @@ never a mystery:
 Together with `shared=true` on the access line, those cover every way a request
 avoids work: riding another request's in-flight run (`shared`), replaying a
 stored report (`analysis=cached`), and skipping the LLM call (`llm=cached`). A failure line carries
-the whole error chain, which is the same text the response body returns as
-`detail`:
+the whole error chain, which the response never does:
 
     WARN postdoc::server::handlers: <-- analysis failed id=5 status=422
       error=cleave analysis of bad.tgz: Failed to read tar entry: corrupt deflate stream
@@ -649,7 +676,7 @@ The server is built for trusted networks. The defaults reflect that.
   16 GiB; `-1` disables the check (use only behind `MemoryMax=` or
   equivalent).
 - **Concurrency is a hard semaphore.** When `--workers` slots are
-  full, new requests get 503 immediately. There is no queue.
+  full, new requests get 429 immediately. There is no queue.
 - **Static analysis only.** No untrusted code is executed. External analysis tools run under process supervision.
 
 ## Example session
@@ -658,10 +685,6 @@ The server is built for trusted networks. The defaults reflect that.
     $ AUTH="Authorization: Bearer $(cat ~/.tok/scan)"
     $ curl -s http://127.0.0.1:49999/_/health
     ok
-    $ curl -s -H "$AUTH" -F file=@/bin/ls http://127.0.0.1:49999/analyze \
-        | jq '.ml | {lvl, prob, version}'
-    {
-      "lvl": -1,
-      "prob": 0.01,
-      "version": "spec=4 abi=1 hash=8f3a91"
-    }
+    $ curl -s -H "$AUTH" -X POST \
+        'http://127.0.0.1:49999/v1/analyze?purl=pkg:npm/left-pad@1.3.0' | jq .decision
+    "allow"
