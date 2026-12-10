@@ -886,6 +886,8 @@ pub(crate) struct RulesStartup {
     /// own default, then [`scan::model::DEFAULT_SEVERITY_LEVEL`]. Ignored
     /// when `thresholds` is set, which bypasses the level grid entirely.
     pub(crate) level: Option<u16>,
+    /// A numeric preset (`0..=9`) resolved against the loaded bundle.
+    pub(crate) preset: Option<u8>,
     /// Manual probability cutoffs, bypassing the level grid.
     pub(crate) thresholds: Option<Thresholds>,
     /// The startup refresh (`-u` / `--no-update`). [`Refresh::Skip`] also
@@ -915,7 +917,8 @@ impl RulesStartup {
         // would come up, report healthy, and fail every analysis.
         scan::refresh_rules_at_startup(self.refresh)?;
         let model_dir = scan::cli::resolve_model_dir(self.model_dir)?;
-        let level = scan::cli::operating_level(self.level, self.thresholds.is_some(), &model_dir);
+        let selected = scan::cli::selected_fpr(self.level, self.preset, &model_dir);
+        let level = scan::cli::operating_level(selected, self.thresholds.is_some(), &model_dir);
         Ok(Rules {
             model_dir,
             level,

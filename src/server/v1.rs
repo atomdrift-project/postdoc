@@ -19,8 +19,7 @@ use super::error::ApiError;
 use super::flight::{Attachment, FlightKey, Outcome};
 use super::handlers::sanitize_upload_filename;
 use scan::corpus_precheck::same_analyzer;
-use scan::server::decision;
-use scan::server::decision::V1Decision;
+use scan::server::decision::{FprSelection, V1Decision};
 use scan::server::locate::{
     Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, valid_http_url,
     valid_upload_source_url,
@@ -39,9 +38,10 @@ pub(super) struct V1LookupQuery {
     purl: Vec<String>,
     url: Vec<String>,
     sha256: Vec<String>,
-    /// How many false positives per 100 million benign files the caller will
-    /// tolerate. Chosen by them, unlike `fires_at`, which is measured.
-    false_positive_budget: Option<u16>,
+    /// Caller's false-positive policy selector (`level=0..9`, `fpr=0..32767`, or
+    /// legacy `false_positive_budget=0..32767`). Chosen by them, unlike `fires_at`,
+    /// which is measured.
+    policy: Option<FprSelection>,
     /// A budget that was sent but is not a number. Held rather than silently
     /// defaulted: a caller who meant to loosen their budget and got the strict
     /// default back would see verdicts they never asked for and never learn why.
@@ -117,7 +117,7 @@ impl V1LookupQuery {
             purl: Vec::new(),
             url: Vec::new(),
             sha256: Vec::new(),
-            false_positive_budget: None,
+            policy: None,
             bad_budget: None,
             force: false,
             fresh: false,
@@ -130,10 +130,26 @@ impl V1LookupQuery {
                 "purl" => q.purl.push(value.into_owned()),
                 "url" => q.url.push(value.into_owned()),
                 "sha256" => q.sha256.push(value.into_owned()),
-                "false_positive_budget" => match value.parse::<u16>() {
-                    Ok(n) => q.false_positive_budget = Some(n),
-                    Err(_) => q.bad_budget = Some(value.into_owned()),
-                },
+                "false_positive_budget" | "fpr" | "level" => {
+                    let parsed = if key == "level" {
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&n| n <= 9)
+                            .map(FprSelection::Preset)
+                    } else {
+                        value
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&n| n <= scan::model::MAX_FPR)
+                            .map(FprSelection::Exact)
+                    };
+                    if q.policy.is_some() || parsed.is_none() {
+                        q.bad_budget = Some(value.into_owned());
+                    } else {
+                        q.policy = parsed;
+                    }
+                }
                 // Only an affirmative spelling forces a run, because the
                 // expensive reading of an ambiguous value is the one that
                 // burns an analysis slot. `fresh` follows the same rule, for
@@ -155,18 +171,16 @@ impl V1LookupQuery {
     }
 
     /// The caller's budget, or a 400 naming what they sent instead.
-    fn budget(&self, server_level: Option<u16>) -> Result<u16, ApiError> {
+    fn budget(&self) -> Result<FprSelection, ApiError> {
         if let Some(bad) = self.bad_budget.as_deref() {
             return Err(ApiError::bad_request(
                 "invalid_false_positive_budget",
                 format!(
-                    "false_positive_budget must be a whole number from 0 to 65535, not {bad:?}."
+                    "Supply one level (0–9), fpr or false_positive_budget (0–32767); rejected {bad:?}."
                 ),
             ));
         }
-        Ok(self
-            .false_positive_budget
-            .unwrap_or_else(|| decision::default_budget(server_level)))
+        Ok(self.policy.unwrap_or(FprSelection::Preset(5)))
     }
 }
 
@@ -216,7 +230,7 @@ struct V1Analyze {
     request_id: u64,
     started: Instant,
     q: V1LookupQuery,
-    budget: u16,
+    budget: FprSelection,
     follow: RequestFollow,
     /// The package as the caller spelled it, and its normalized key.
     purl: Option<(String, String)>,
@@ -281,7 +295,7 @@ impl V1Analyze {
         // they named the artifact, and answering it only after the body has
         // been read would make the same request a 400 or a 503 depending on
         // whether the model happened to be loaded.
-        let budget = q.budget(state.config.level).map_err(|e| Box::new(e.v1()))?;
+        let budget = q.budget().map_err(|e| Box::new(e.v1()))?;
         // Everything this server analyses is filed, whatever policy produced
         // it: a corpus that records a shallower answer than it might have is
         // worth more than one that records nothing at all.
@@ -680,7 +694,7 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
         let key = sha.clone();
         if let Some(verdict) = index_query(move |index| index.sha(&key)).await.flatten() {
             let mut resp = answered(
-                V1Decision::stored(&verdict, None, req.budget),
+                V1Decision::stored_with_policy(&verdict, None, req.budget),
                 Source::Index,
                 req.elapsed_ms(),
             );
@@ -711,7 +725,12 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
             .ok()
             .flatten();
         if same_analyzer(&record, local.as_deref()) {
-            let decided = V1Decision::corpus(&record, Some(&sha), None, req.budget);
+            let decided = V1Decision::corpus(
+                &record,
+                Some(&sha),
+                None,
+                req.budget.resolve(record.default_fpr),
+            );
             let mut resp = answered(decided, Source::from(source), req.elapsed_ms());
             if let Some(name) = req.follow.policy.follow_name()
                 && let Ok(value) = HeaderValue::from_str(&name)
@@ -975,19 +994,19 @@ impl Named {
     /// would put a sha256 in the `purl` field, where `/v1/lookup` reports null
     /// for the same artifact. The verdict is stored under the normalized key;
     /// only the answer going back out is spelled the caller's way.
-    fn decision(&self, result: &scan::engine::ScanResult, budget: u16) -> V1Decision {
+    fn decision(&self, result: &scan::engine::ScanResult, budget: FprSelection) -> V1Decision {
         match self {
             Self::Purl { key, asked } => {
                 let verdict = scan::lookup::Verdict::from_scan(result, Some(key));
-                V1Decision::stored(&verdict, Some(key), budget).asked_about(Some(asked))
+                V1Decision::stored_with_policy(&verdict, Some(key), budget).asked_about(Some(asked))
             }
             Self::Url(url) => {
                 let verdict = scan::lookup::Verdict::from_scan(result, None);
-                V1Decision::stored(&verdict, None, budget).with_url(Some(url))
+                V1Decision::stored_with_policy(&verdict, None, budget).with_url(Some(url))
             }
             Self::Upload { .. } => {
                 let verdict = scan::lookup::Verdict::from_scan(result, None);
-                V1Decision::stored(&verdict, None, budget).asked_about(None)
+                V1Decision::stored_with_policy(&verdict, None, budget).asked_about(None)
             }
         }
     }
@@ -1009,7 +1028,7 @@ impl Named {
 /// named on its headers.
 struct V1Framing {
     request_id: u64,
-    budget: u16,
+    budget: FprSelection,
     started: Instant,
     follow: Option<String>,
     /// Whether the answer is the full result rather than the decision.
@@ -1378,7 +1397,7 @@ pub(super) async fn v1_lookup(
 }
 
 async fn v1_lookup_inner(state: &Arc<AppState>, q: &V1LookupQuery) -> Result<Response, ApiError> {
-    let budget = q.budget(state.config.level)?;
+    let budget = q.budget()?;
     let ask = Ask::parse(&q.sha256, &q.purl, &q.url)?;
     let (answer, source) = ask.answer(state.corpus.as_ref(), budget, q.fresh).await;
     let mut resp = Json(answer).into_response();
@@ -1431,6 +1450,8 @@ mod tests {
         index.put(&Verdict {
             sha256: sha.clone(),
             lvl: Level::At(0),
+            fpr_policy: None,
+            assigned_class: None,
             traits: None,
             traits_at: None,
             eng: "local".into(),
@@ -1445,14 +1466,16 @@ mod tests {
         ] {
             index.alias_url(url, &sha);
             let key = Key::parse(None, None, Some(url)).expect("valid url");
-            let (decided, source) = decide(state.corpus.as_deref(), &key, 25, false).await;
+            let (decided, source) =
+                decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
             assert!(decided.is_answerable(), "{url}: answered from the index");
             assert_eq!(wire(&decided)["sha256"], sha.as_str(), "{url}");
             assert_eq!(source, Source::Index, "{url}");
         }
         let unseen = Key::parse(None, None, Some("https://example.com/never-analyzed.tgz"))
             .expect("valid url");
-        let (decided, _) = decide(state.corpus.as_deref(), &unseen, 25, false).await;
+        let (decided, _) =
+            decide(state.corpus.as_deref(), &unseen, FprSelection::Exact(25), false).await;
         assert!(!decided.is_answerable(), "an unseen URL is not answered");
         Ok(())
     }
@@ -1482,8 +1505,8 @@ mod tests {
             ..super::super::ServerConfig::default()
         })?;
         let key = Key::parse(Some(&"f3".repeat(32)), None, None).expect("valid sha");
-        decide(state.corpus.as_deref(), &key, 25, false).await;
-        decide(state.corpus.as_deref(), &key, 25, true).await;
+        decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
+        decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), true).await;
         task.abort();
         let queries = queries.lock().expect("query log").clone();
         assert_eq!(queries.len(), 2, "{queries:?}");
@@ -1498,7 +1521,8 @@ mod tests {
     async fn an_unanswered_row_credits_no_layer() -> anyhow::Result<()> {
         let (_router, state) = super::super::assemble(super::super::ServerConfig::default())?;
         let key = Key::parse(Some(&"f4".repeat(32)), None, None).expect("valid sha");
-        let (decided, source) = decide(state.corpus.as_deref(), &key, 25, false).await;
+        let (decided, source) =
+            decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
         assert_eq!(wire(&decided)["decision"], "unanalyzed");
         assert_eq!(source, Source::None);
         Ok(())
@@ -1517,6 +1541,8 @@ mod tests {
         index.replace(&Verdict {
             sha256: clean_sha.clone(),
             lvl: Level::Clean,
+            fpr_policy: None,
+            assigned_class: None,
             traits: None,
             traits_at: None,
             eng: "local".into(),
@@ -1555,11 +1581,12 @@ mod tests {
             held(index, &key, false).is_some(),
             "standalone workers retain local lookups"
         );
-        let (single, _) = decide(state.corpus.as_deref(), &key, 25, false).await;
+        let (single, _) =
+            decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
         assert_eq!(wire(&single)["fires_at"], 0);
         assert_eq!(wire(&single)["sha256"], critical_sha.as_str());
         let (scan::server::locate::Answer::Many(batch), _) = Ask::Many(vec![key.clone(), key])
-            .answer(state.corpus.as_ref(), 25, false)
+            .answer(state.corpus.as_ref(), FprSelection::Exact(25), false)
             .await
         else {
             panic!("two keys answer with a list");
@@ -1574,7 +1601,8 @@ mod tests {
             "single and batch lookups must reach the corpus"
         );
         let exact = Key::parse(Some(&clean_sha), Some(purl), None).expect("valid keys");
-        let (decision, _) = decide(state.corpus.as_deref(), &exact, 25, false).await;
+        let (decision, _) =
+            decide(state.corpus.as_deref(), &exact, FprSelection::Exact(25), false).await;
         assert_eq!(wire(&decision)["fires_at"], -1);
         assert_eq!(wire(&decision)["sha256"], clean_sha.as_str());
         assert_eq!(
@@ -1844,5 +1872,45 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         Ok(())
+    }
+
+    #[test]
+    fn v1_policy_parses_level_fpr_and_rejects_conflicts() {
+        assert_eq!(
+            V1LookupQuery::parse(Some("purl=pkg:npm/a@1.0.0"))
+                .budget()
+                .unwrap(),
+            FprSelection::Preset(5)
+        );
+        assert_eq!(
+            V1LookupQuery::parse(Some("purl=pkg:npm/a@1.0.0&level=4"))
+                .budget()
+                .unwrap(),
+            FprSelection::Preset(4)
+        );
+        assert_eq!(
+            V1LookupQuery::parse(Some("purl=pkg:npm/a@1.0.0&fpr=3000"))
+                .budget()
+                .unwrap(),
+            FprSelection::Exact(3000)
+        );
+        assert_eq!(
+            V1LookupQuery::parse(Some("purl=pkg:npm/a@1.0.0&false_positive_budget=25"))
+                .budget()
+                .unwrap(),
+            FprSelection::Exact(25)
+        );
+        for bad in [
+            "level=10",
+            "level=4&fpr=1500",
+            "fpr=100&fpr=200",
+            "fpr=32768",
+            "level=",
+        ] {
+            assert!(
+                V1LookupQuery::parse(Some(bad)).budget().is_err(),
+                "{bad} should be rejected"
+            );
+        }
     }
 }

@@ -106,12 +106,16 @@ impl<'de> Deserialize<'de> for Level {
         // Every calibrated grid tops out well inside u16 (scan's is 25000), so
         // a larger number is a different scale, not a looser budget. Refusing
         // it beats saturating it into a verdict nobody measured.
-        u16::try_from(raw).map(Self::At).map_err(|_| {
-            D::Error::invalid_value(
-                Unexpected::Signed(i64::from(raw)),
-                &"a false-positive budget of -1 or 0..=65535",
-            )
-        })
+        u16::try_from(raw)
+            .ok()
+            .filter(|&v| v <= scan::model::MAX_FPR)
+            .map(Self::At)
+            .ok_or_else(|| {
+                D::Error::invalid_value(
+                    Unexpected::Signed(i64::from(raw)),
+                    &"a false-positive budget of -1 or 0..=32767",
+                )
+            })
     }
 }
 

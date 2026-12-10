@@ -544,7 +544,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 scanners: cli.daemon.scanners()?,
                 rules: worker::RulesStartup {
                     model_dir: None,
-                    level: cli.global.level,
+                    level: cli.global.fpr,
+                    preset: cli.global.preset,
                     thresholds: None,
                     refresh: cli.global.refresh(),
                     slow_rule_ms: scan::cli::DEFAULT_SLOW_RULE_MS,
@@ -602,7 +603,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 scanners: cli.daemon.scanners()?,
                 rules: worker::RulesStartup {
                     model_dir: None,
-                    level: cli.global.level,
+                    level: cli.global.fpr,
+                    preset: cli.global.preset,
                     thresholds: None,
                     refresh: cli.global.refresh(),
                     slow_rule_ms: scan::cli::DEFAULT_SLOW_RULE_MS,
@@ -812,7 +814,7 @@ mod tests {
             "postdoc",
             "--llm",
             "http://vllm:8000/v1",
-            "-l",
+            "--fpr",
             "50",
             "--zip-password",
             "infected",
@@ -823,7 +825,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cli.global.llm.as_deref(), Some("http://vllm:8000/v1"));
-        assert_eq!(cli.global.level, Some(50));
+        assert_eq!(cli.global.fpr, Some(50));
         assert_eq!(cli.global.zip_passwords, vec!["infected".to_owned()]);
     }
 
