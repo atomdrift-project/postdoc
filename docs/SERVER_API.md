@@ -628,7 +628,7 @@ identical across deploy levels, so a result can be cached once and shared.
 A caller derives the verdict from it and its own budget `N`:
 
     hostile     when fires_at <= N
-    suspicious  when fires_at <= min(grid_max, max(500, 100 × N))
+    suspicious  when fires_at <= min(grid_max, max(500, 32 × N))
     benign      otherwise
 
 The verdict mode is resolved as follows:
