@@ -209,7 +209,7 @@ What is known about an artifact, as a decision. Never analyzes.
     GET /v1/lookup?purl=<url-encoded>
     GET /v1/lookup?sha256=<64hex>
     GET /v1/lookup?purl=a&purl=b          up to 50 per URL
-    GET /v1/lookup?purl=<p>&false_positive_budget=25
+    GET /v1/lookup?purl=<p>&level=4
 
 Answers from this worker's own index first. On a miss it defers to the
 corpus — hopper's `/v1/lookup` on `--hopper`, falling back to
@@ -273,12 +273,14 @@ loaded, or a corpus that cannot be reached, is `unavailable` — never
 one that fires at no level, `null` for a record predating levels or
 written under manual `--threshold-*`. It is measured.
 
-`false_positive_budget` is chosen: what the caller will tolerate.
-Default is this server's own `--level`, resolved as usual (flag, then
-the bundle's `default_severity_level`, then the shipped constant), so a
-retuned deploy moves with it. `decision` is `block` when `fires_at` is
-at or below it. A budget that is not a whole number from 0 to 65535 is
-a 400 rather than a silent fall back.
+The budget is chosen: what the caller will tolerate. `level=0..9` is a
+preset relative to each artifact's recommendation (`cutoff`, or 25 without
+one), halving or doubling per step; omitted, it is `5`, the recommendation.
+For existing callers, `fpr=0..32767` is an exact budget, and the legacy
+`false_positive_budget` scales with the recommendation (25 is the
+recommendation). `decision` is `block` when `fires_at` is at or below the
+budget. More than one, or a value out of range, is a 400 rather than a
+silent fall back.
 
 `severity` is read against the same budget; see [Thresholds](#thresholds). It
 is `benign`, `suspicious`, `hostile` or `dual-use`, and `null` when there is no
@@ -300,7 +302,7 @@ request names artifacts one way — `purl`, `sha256` or `url`, never two).
 Analyze a package and answer with a decision.
 
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0
-    POST /v1/analyze?purl=pkg:npm/evil@1.0.0&false_positive_budget=25
+    POST /v1/analyze?purl=pkg:npm/evil@1.0.0&level=4
     POST /v1/analyze?url=https://example.com/app.tgz
     POST /v1/analyze?sha256=<64hex>&refresh=1
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&force=1
