@@ -1863,9 +1863,7 @@ mod tests {
         let resp = v1_analyze(
             State(Arc::clone(&state)),
             Extension(RequestId(1)),
-            axum::extract::RawQuery(Some(
-                "url=scp%3A%2F%2F192.42.116.18%2Fbin%2Fdhpcd".into(),
-            )),
+            axum::extract::RawQuery(Some("url=scp%3A%2F%2F192.42.116.18%2Fbin%2Fdhpcd".into())),
             HeaderMap::new(),
             axum::body::Body::empty(),
         )
