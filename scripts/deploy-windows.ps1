@@ -297,12 +297,13 @@ foreach ($key in @('BIND','ALLOW_CIDR','WORKERS','DATA_DIR','MAX_RSS_GB','IDLE',
     $value = [Environment]::GetEnvironmentVariable($key)
     if ($null -ne $value) { $configuration[$key] = $value }
 }
-$configuration['LLM'] = [string]$Llm
-$configuration['LLM_MODEL'] = [string]$LlmModel
+# Defaulted settings and addresses only when named, so a rollout follows a
+# changed default.
+$named = -split [string]$env:DEPLOY_NAMED
+if ($named -contains 'LLM') { $configuration['LLM'] = [string]$Llm }
+if ($named -contains 'LLM_MODEL') { $configuration['LLM_MODEL'] = [string]$LlmModel }
 if ($Feed) { $configuration['FEED'] = $Feed }
 if ($TraitsDir) { $configuration['TRAITS_DIR'] = $TraitsDir }
-# Addresses only when named, so a rollout follows a changed default.
-$named = -split [string]$env:HOPPER_NAMED
 if ($named -contains 'HOPPER') {
     $configuration[$(if ($Mode -eq 'serve') { 'HOPPER' } else { 'URL' })] = $(if ($Url) { $Url } else { 'none' })
 }

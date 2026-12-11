@@ -181,6 +181,12 @@ without a manifest, it recovers literal flags from the installed service.
 A named address, `HOPPER=none` included, is preserved; an explicit rollout
 `URL=` overrides it.
 
+Settings the Makefile defaults (`LLM`, `LLM_MODEL`, `SCANNERS`) are recorded
+the same way: only when named on the command line or in the environment, so a
+rollout follows a changed default. A manifest written before that rule may
+hold a former default `LLM` chain as if it were named; rollout drops one that
+matches a former default, and the host takes today's.
+
 Secrets are not in the manifest. Instead, rollout copies each token named in
 `TOKENS` (default `rules llm`) from the operator's `~/.tok` to the deploying
 user's `~/.tok` on every postdoc host, over the ssh session's stdin, just

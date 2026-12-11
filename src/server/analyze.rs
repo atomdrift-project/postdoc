@@ -22,8 +22,8 @@ use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestG
 use postdoc::scanners::{Input, Scanners};
 use scan::analysis::{Analysis, ModelResources, RequestPhase, Timeline};
 use scan::engine::{HopperRoute, ScanResult};
-use scan::model::{Classification, Level};
-use scan::server::locate::Reached;
+use scan::model::{Classification, FprSelection, Level};
+use scan::server::locate::{Answer, Ask, Key, Reached};
 use scan::upload::{Origin, Uploader};
 
 /// Request-scoped traversal and storage behavior.
@@ -250,7 +250,7 @@ impl Leader {
                     &analysis,
                     refresh,
                     hopper,
-                    corpus.as_deref().map(|corpus| (corpus, &runtime)),
+                    (corpus.as_ref(), &runtime),
                     &scanners,
                 ),
                 Job::Url(url) => classify_url(&url, analysis(), hopper, &scanners),
@@ -598,18 +598,19 @@ pub(super) fn upload_artifact(
 /// Fetch the PURL's artifact (and its registry record), then classify — and,
 /// when the PURL names a whole release, every other file the release ships.
 /// The worst of them is returned; each of the others is filed (index and
-/// hopper) under its own digest as soon as it is outranked. Scan looks up
-/// provenance itself — beamline does not supply it.
+/// hopper) under its own digest as soon as it is outranked. A file that
+/// already has an answer is not judged again (see [`answered_digests`]).
+/// Scan looks up provenance itself — beamline does not supply it.
 ///
 /// `template` builds each file's analysis. `corpus` comes with the runtime it
-/// is read on: the registry fallback asks hopper what it holds, and this runs
-/// on a blocking thread.
+/// is read on: this runs on a blocking thread, and the answered files and the
+/// registry fallback are looked up by blocking on it.
 fn classify_purl<'a>(
     purl: &str,
     template: &dyn Fn() -> Analysis<'a>,
     refresh: bool,
     hopper: Option<(&Uploader, Option<&Origin>)>,
-    corpus: Option<(&Corpus, &Handle)>,
+    (corpus, runtime): (Option<&Arc<Corpus>>, &Handle),
     scanners: &Scanners,
 ) -> anyhow::Result<ScanResult> {
     use fletch::RefLocator;
@@ -661,12 +662,20 @@ fn classify_purl<'a>(
             .as_ref()
             .filter(|reg| reg.version_removed == Some(true))
             .and_then(scan::fetch::registry_document),
-        Err(_) => registry.as_ref().and_then(scan::fetch::registry_document),
+        Err(error) => {
+            tracing::warn!(purl, error = %format!("{error:#}"), "payload not fetched; analyzing the registry's record instead");
+            registry.as_ref().and_then(scan::fetch::registry_document)
+        }
     };
     if let Some((name, bytes)) = fallback {
         mark("purl:registry-document");
-        let hopper_route =
-            offer_registry_fallback(corpus, hopper, purl, &name, registry_provenance.as_ref());
+        let hopper_route = offer_registry_fallback(
+            corpus.map(|corpus| (corpus.as_ref(), runtime)),
+            hopper,
+            purl,
+            &name,
+            registry_provenance.as_ref(),
+        );
         let mut result = scan::analysis::classify_bytes(
             bytes::Bytes::from(bytes),
             Analysis {
@@ -708,6 +717,16 @@ fn classify_purl<'a>(
         .find(|candidate| candidate.preferred)
         .and_then(|candidate| candidate.artifact_purl.clone());
     let mut seen = HashSet::from([worst.sha256.clone()]);
+    // A file already answered — judged here or by another worker, or vouched
+    // for by the bloom filters — keeps that answer: the release's file list
+    // reads it from where it is. A refresh judges every file again.
+    let answered = if refresh {
+        HashSet::new()
+    } else {
+        answered_digests(&candidates, corpus, runtime)
+    };
+    let held = answered.len();
+    seen.extend(answered);
     let (mut judged, mut skipped) = (1_usize, 0_usize);
     // The other files, in the release's order: not the one judged above, nor
     // one whose listed digest is a file already judged. A file whose listed
@@ -808,6 +827,7 @@ fn classify_purl<'a>(
     tracing::info!(
         purl,
         judged,
+        held,
         skipped,
         worst = worst_purl.as_deref().unwrap_or(purl),
         sha256 = %worst.sha256,
@@ -824,6 +844,44 @@ fn classify_purl<'a>(
 pub(super) fn names_release(purl: &str) -> bool {
     fletch::purl::normalize(purl)
         .is_some_and(|full| fletch::purl::identity(purl).is_some_and(|bare| bare == full))
+}
+
+/// The listed sha256 digests of the release's other files that already have
+/// an answer, decided exactly as the release's file list decides it: this
+/// host's index, then the filters and hopper. Those files are listed as they
+/// stand rather than fetched and judged again. When nothing can be asked,
+/// none: every file is judged.
+fn answered_digests(
+    candidates: &[fletch::fetch::ArtifactCandidate],
+    corpus: Option<&Arc<Corpus>>,
+    runtime: &Handle,
+) -> HashSet<String> {
+    let (digests, keys): (Vec<String>, Vec<Key>) = candidates
+        .iter()
+        .filter(|candidate| !candidate.preferred)
+        .filter_map(|candidate| {
+            let sha = candidate.checksums.get("sha256")?.to_ascii_lowercase();
+            let key = Key::parse(Some(&sha), None, None).ok()?;
+            Some((sha, key))
+        })
+        .unzip();
+    if keys.is_empty() {
+        return HashSet::new();
+    }
+    // Whether a file is answered does not depend on the budget it is graded
+    // at; the bundle's own preset stands in for any.
+    let (answer, _) =
+        runtime.block_on(Ask::Many(keys).answer(corpus, FprSelection::Preset(5), false));
+    let rows = match answer {
+        Answer::Many(rows) => rows,
+        Answer::One(row) => vec![*row],
+    };
+    digests
+        .into_iter()
+        .zip(rows)
+        .filter(|(_, row)| row.is_answerable())
+        .map(|(sha, _)| sha)
+        .collect()
 }
 
 /// Whether a file graded `a` (its level and class) is worse than one graded

@@ -157,6 +157,7 @@ every route scan did. It now answers only what its callers use, all behind the
 | `GET  /v1/lookup` | beamline | The decision API. |
 | `POST /v1/analyze` | beamline, promoter | Analyze and answer; NDJSON progress frames, then the decision. |
 | `GET  /v1/status` | beamline | The reconnect probe: is an analysis of this artifact running here? |
+| `POST /v1/appeal` | beamline | A false-positive appeal, filed with hopper's primary. |
 | `GET  /_/stats` | beamline, promoter, deploy | Routing signals, uptime, idle-worker state. |
 | `GET  /_/health` | probes, deploy, promoter | Readiness in one word. The only unauthenticated route. |
 

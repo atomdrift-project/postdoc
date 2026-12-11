@@ -41,11 +41,13 @@ LLM_MODEL ?=
 HOPPER ?= http://hopper-api:8081,http://10.9.8.10:8081,https://hops.atomdrift.net
 HOPPER_REPLICA ?= http://hopper-api-ro:8081,http://10.9.8.149:8081,https://hops-ro.atomdrift.net
 HOPPER_URL = $(if $(strip $(URL)),$(URL),$(HOPPER))
-# The addresses named on the command line or in the environment rather than
-# defaulted. Only those are saved in a host's deploy manifest, so a rollout
-# follows a changed default.
+# The defaulted settings named on the command line or in the environment
+# rather than left to their default here. Only those are saved in a host's
+# deploy manifest, so a rollout follows a changed default: one saved because
+# it was the default when the host was first deployed would pin it forever.
 named = $(filter-out undefined default file,$(foreach v,$(1),$(origin $(v))))
-HOPPER_NAMED = $(strip $(if $(call named,URL HOPPER),HOPPER) $(if $(call named,HOPPER_REPLICA),HOPPER_REPLICA))
+DEPLOY_NAMED = $(strip $(if $(call named,URL HOPPER),HOPPER) \
+  $(foreach v,HOPPER_REPLICA LLM LLM_MODEL SCANNERS,$(if $(call named,$(v)),$(v))))
 
 .PHONY: all build release pgo-train quick install lint fix test test-bash-scanner install-precommit clean help
 
@@ -262,10 +264,10 @@ deploy-worker deploy-server:
 
 _deploy-worker: check-hopper release
 	@[ "$(HOPPER_URL)" != none ] || { echo "error: a worker needs a hopper; HOPPER=none is for servers" >&2; exit 1; }
-	@$(MAKE) --no-print-directory _deploy MODE=worker URL="$(HOPPER_URL)" HOPPER_NAMED="$(HOPPER_NAMED)"
+	@$(MAKE) --no-print-directory _deploy MODE=worker URL="$(HOPPER_URL)" DEPLOY_NAMED="$(DEPLOY_NAMED)"
 
 _deploy-server: check-hopper release
-	@$(MAKE) --no-print-directory _deploy MODE=serve URL="$(if $(filter none,$(HOPPER_URL)),,$(HOPPER_URL))" HOPPER_NAMED="$(HOPPER_NAMED)"
+	@$(MAKE) --no-print-directory _deploy MODE=serve URL="$(if $(filter none,$(HOPPER_URL)),,$(HOPPER_URL))" DEPLOY_NAMED="$(DEPLOY_NAMED)"
 
 check-hopper:
 	@[ -n "$(strip $(HOPPER_URL))" ] || { \
@@ -280,7 +282,7 @@ rollout:
 _deploy: export LLM := $(LLM)
 _deploy: export LLM_MODEL := $(LLM_MODEL)
 _deploy: export HOPPER_REPLICA := $(HOPPER_REPLICA)
-_deploy: export HOPPER_NAMED := $(HOPPER_NAMED)
+_deploy: export DEPLOY_NAMED := $(DEPLOY_NAMED)
 _deploy:
 	@case "$$(uname -s)" in \
 	  Linux)   ./scripts/deploy.sh "$(MODE)" "$(URL)" "target/release/$(BINARY)" ;; \

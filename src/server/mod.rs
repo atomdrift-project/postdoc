@@ -14,6 +14,8 @@
 //!                       a package's lists every file of its release
 //!   POST /v1/analyze    — a decision (the full result with `?full=1`),
 //!                       streamed if the analysis is slow
+//!   POST /v1/appeal     — a false-positive appeal, filed with hopper's
+//!                       primary (no slot)
 //!
 //! [`ServerConfig`] is plain data: [`Startup::resolve`] builds it from a
 //! command line, and [`build_app`] validates it before anything starts.
@@ -21,6 +23,7 @@
 mod access;
 mod acl;
 mod analyze;
+mod appeal;
 mod corpus;
 mod diag;
 mod error;
@@ -909,6 +912,8 @@ struct AppState {
     cap_aborts: AtomicU64,
     /// Where analyses spent their time, per phase.
     phase_durations: metrics::PhaseDurations,
+    /// Appeals answered, by outcome.
+    appeals: metrics::Appeals,
     /// Machine-wide cores busy between consecutive `/_/stats` reads.
     cpu_busy: CpuBusy,
     /// Raised when the server stops, so background tasks wind down with it.
@@ -1366,6 +1371,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
         in_flight: dashmap::DashMap::new(),
         cap_aborts: AtomicU64::new(0),
         phase_durations: metrics::PhaseDurations::default(),
+        appeals: metrics::Appeals::default(),
         shutdown,
         tasks: Arc::new(Tasks::default()),
         jobs: Jobs::default(),
@@ -1390,6 +1396,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
         .route("/v1/status", get(handlers::status))
         .route("/v1/lookup", get(v1::v1_lookup))
         .route("/v1/analyze", post(v1::v1_analyze))
+        .route("/v1/appeal", post(appeal::v1_appeal))
         .layer(DefaultBodyLimit::max(state.config.max_body_size))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), acl::acl))
         // Outermost: every request gets an id and an access-log line, including

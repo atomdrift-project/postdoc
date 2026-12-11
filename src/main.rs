@@ -115,6 +115,12 @@ const USER_AGENT: &str = concat!("postdoc/", env!("CARGO_PKG_VERSION"));
 /// than idling in a loop that will never claim anything.
 const EXIT_ERROR: u8 = 1;
 
+/// The fetch cache's byte ceiling on a worker, ten times a one-off scan's: a
+/// release's files and the packages they import come back with every
+/// re-analysis, and a single 2 GiB artifact would churn a scan-sized cache.
+/// fletch's free-space floor still gives disk back before it fills.
+const FETCH_CACHE_BYTES: u64 = 80 << 30;
+
 /// Settings both daemons take.
 ///
 /// Declared once and flattened into each mode rather than written twice. A
@@ -434,10 +440,13 @@ fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                // `cache_sweep` is fletch's: what its sweeps evict, and why
-                // one refuses a cache directory.
+                // `cache_sweep` and `cache` are fletch's: what its sweeps
+                // evict, and why it refuses a cache directory or cannot
+                // write an entry. `fletch` warns of fetches that fail.
                 .unwrap_or_else(|_| {
-                    tracing_subscriber::EnvFilter::new("postdoc=info,scan=info,cache_sweep=info")
+                    tracing_subscriber::EnvFilter::new(
+                        "postdoc=info,scan=info,cache_sweep=info,cache=warn,fletch=warn",
+                    )
                 }),
         )
         // Stdout carries command output (`iter-files` JSON lines, `version`).
@@ -461,6 +470,13 @@ fn main() -> ExitCode {
     // Reclaim stale and oversized caches on a recurring loop, as a
     // never-exiting daemon needs.
     if matches!(cli.command, Command::Worker { .. } | Command::Serve { .. }) {
+        if let Err(in_force) = fletch::cache_sweep::set_max_bytes(FETCH_CACHE_BYTES) {
+            tracing::warn!(
+                in_force,
+                wanted = FETCH_CACHE_BYTES,
+                "the fetch cache's limits were read before postdoc set its ceiling"
+            );
+        }
         scan::cache_cleanup::start(true);
     }
     match run(cli) {
@@ -489,6 +505,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     cleave::feed::resolve(cli.global.feed)?;
     if matches!(cli.command, Command::Worker { .. } | Command::Serve { .. }) {
         cleave::rule_update::sign_in()?;
+        // Every fetch hands its bytes back through this cache. Through one
+        // that cannot hold them every PURL and URL analysis fails, quietly
+        // enough to look like a registry that has nothing: refuse to start.
+        scan::fetch::check_blob_cache().map_err(|error| {
+            error.context("the fetch cache cannot hold downloads; refusing to start")
+        })?;
     }
     // Stabilize trait discovery before any cleave shared resource initializes.
     scan::traits_repo::prepare_runtime_env();

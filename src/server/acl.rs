@@ -624,6 +624,7 @@ mod tests {
             "/v1/status?sha256=00",
             "/v1/lookup?sha256=00",
             "/v1/analyze",
+            "/v1/appeal?sha256=00",
         ] {
             assert_eq!(
                 send(path, None, LOCAL).await,

@@ -213,7 +213,7 @@ class Host:
             path.write_text(source)
         helper = self.scripts / "deploy-deps.sh"
         helper.write_text(helper.read_text().replace("SERVICE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "SERVICE_PATH=" + str(self.bin)))
-        self.env = {k: v for k, v in os.environ.items() if k not in ("HOPPER_TOKEN_FILE", "SCAN_TOKEN_FILE", "LLM_TOKEN_FILE", "TOKEN_FILE", "SCAN_LLM_KEY", "OPENROUTER_TOKEN_FILE", "RULES_TOKEN_FILE", "FEED", "TRAITS_DIR", "HOPPER_REPLICA", "HOPPER_NAMED", "WORKERS", "IDLE", "BIND", "ALLOW_CIDR", "DATA_DIR", "MAX_RSS_GB")}
+        self.env = {k: v for k, v in os.environ.items() if k not in ("HOPPER_TOKEN_FILE", "SCAN_TOKEN_FILE", "LLM_TOKEN_FILE", "TOKEN_FILE", "SCAN_LLM_KEY", "OPENROUTER_TOKEN_FILE", "RULES_TOKEN_FILE", "FEED", "TRAITS_DIR", "HOPPER_REPLICA", "DEPLOY_NAMED", "WORKERS", "IDLE", "BIND", "ALLOW_CIDR", "DATA_DIR", "MAX_RSS_GB")}
         self.env.update(PATH=str(self.bin), HOME=str(self.operator), MOCK_ROOT=str(self.root),
                         MOCK_PLATFORM=platform, LLM="https://llm.example/v1", LLM_MODEL="", MEMORY_MAX="1G", HEALTH_WAIT="1",
                         # Installing scanners is exercised by test-deploy-scanners.py.
@@ -286,7 +286,6 @@ class DeployTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 host = self.host(existing=True)
                 host.home.parent.mkdir()
-                original_owner = host.home.parent.stat().st_uid
                 state = host.state()
                 state["legacy_parent"] = True
                 (host.root / "state.json").write_text(json.dumps(state))
@@ -295,8 +294,13 @@ class DeployTests(unittest.TestCase):
                     result = host.run(mode=mode)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(host.home.parent.stat().st_mode & 0o777, 0o751)
-                    self.assertEqual(host.home.parent.stat().st_uid, original_owner)
                     self.assertEqual(host.home.stat().st_mode & 0o777, 0o750)
+                    # fletch trusts postdoc's cache only under directories no
+                    # other user owns: the scan-owned parent is handed to root.
+                    calls = host.state()["calls"]
+                    parent = str(host.home.parent)
+                    self.assertIn(["chown", ["root:root", parent]], calls)
+                    self.assertIn(["chmod", ["go-w", parent]], calls)
                 self.assertEqual(host.state()["starts"], 1)
                 unit = host.units / ("postdoc-worker.service" if mode == "worker" else "postdoc.service")
                 self.assertIn("Type=exec\n", unit.read_text())
@@ -423,7 +427,8 @@ class DeployTests(unittest.TestCase):
 
     def test_explicit_settings_reach_unit_and_manifest(self):
         host = self.host()
-        result = host.run(WORKERS="8", IDLE="0", BIND="0.0.0.0:50123", ALLOW_CIDR="10.0.0.0/8", MAX_RSS_GB="-1")
+        result = host.run(WORKERS="8", IDLE="0", BIND="0.0.0.0:50123", ALLOW_CIDR="10.0.0.0/8", MAX_RSS_GB="-1",
+                          DEPLOY_NAMED="SCANNERS")
         self.assertEqual(result.returncode, 0, result.stderr)
         unit = (host.units / "postdoc.service").read_text()
         args = shlex.split(next(line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStart=")))
@@ -453,7 +458,7 @@ class DeployTests(unittest.TestCase):
                     deployed = host.run(mode=mode, LLM=chain)
                     self.assertEqual(deployed.returncode, 0, deployed.stderr)
                     saved = json.loads((host.config / (mode + ".json")).read_text())
-                    self.assertEqual(saved["LLM"], chain)
+                    self.assertNotIn("LLM", saved, "a default is not pinned on the host")
                     if platform == "Linux":
                         unit = host.units / ("postdoc.service" if mode == "serve" else "postdoc-worker.service")
                         self.assertIn("SCAN_LLM=" + chain, unit.read_text())
@@ -590,11 +595,60 @@ class DeployTests(unittest.TestCase):
                 saved = json.loads((host.config / (mode + ".json")).read_text())
                 self.assertNotIn(key, saved)
                 self.assertNotIn("HOPPER_REPLICA", saved)
-                result = host.run(mode=mode, HOPPER_REPLICA=replica, HOPPER_NAMED="HOPPER HOPPER_REPLICA")
+                result = host.run(mode=mode, HOPPER_REPLICA=replica, DEPLOY_NAMED="HOPPER HOPPER_REPLICA")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 saved = json.loads((host.config / (mode + ".json")).read_text())
                 self.assertEqual(saved[key], "https://hopper.example")
                 self.assertEqual(saved.get("HOPPER_REPLICA"), replica if mode == "serve" else None)
+
+    def test_only_named_defaulted_settings_are_saved(self):
+        # The Makefile always hands the deploy its LLM, LLM_MODEL and
+        # SCANNERS. Saved when only defaulted, they outlived every later
+        # default: mci kept the Oct 23 LLM chain through every rollout.
+        for mode in ("serve", "worker"):
+            with self.subTest(mode=mode):
+                host = self.host()
+                result = host.run(mode=mode, LLM="https://llm.example/v1", LLM_MODEL="m", SCANNERS="none")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = json.loads((host.config / (mode + ".json")).read_text())
+                for key in ("LLM", "LLM_MODEL", "SCANNERS"):
+                    self.assertNotIn(key, saved)
+                result = host.run(mode=mode, LLM="https://llm.example/v1", LLM_MODEL="m", SCANNERS="none",
+                                  DEPLOY_NAMED="LLM LLM_MODEL SCANNERS")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = json.loads((host.config / (mode + ".json")).read_text())
+                self.assertEqual((saved["LLM"], saved["LLM_MODEL"], saved["SCANNERS"]),
+                                 ("https://llm.example/v1", "m", "none"))
+
+    def test_make_names_only_settings_the_operator_gave(self):
+        probe = "postdoc-test-named:\n\t@printf '%s' '$(DEPLOY_NAMED)'\n"
+        base = {key: value for key, value in os.environ.items()
+                if key not in ("LLM", "LLM_MODEL", "SCANNERS", "HOPPER", "HOPPER_REPLICA", "URL",
+                               "MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+
+        def named(*args, **env):
+            result = subprocess.run(
+                ["make", "--no-print-directory", "-s", "-f", "Makefile", "-f", "-", "postdoc-test-named", *args],
+                input=probe, cwd=SCRIPTS.parent, env={**base, **env}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.split()
+
+        self.assertEqual(named(), [])
+        self.assertEqual(named("LLM=https://llm.example/v1", "SCANNERS=clamav"), ["LLM", "SCANNERS"])
+        self.assertEqual(named(LLM_MODEL="m", HOPPER_REPLICA="https://ro.example"), ["HOPPER_REPLICA", "LLM_MODEL"])
+
+    def test_rollout_follows_the_default_past_a_saved_former_default(self):
+        host = self.host()
+        manifest = host.root / "serve.json"
+        export = ["python3", str(SCRIPTS / "deploy-config.py"), "export", str(manifest), "unused"]
+        for former in ("http://10.9.8.149:8000/v1", "https://llm.isotope13.ai/v1,http://10.9.8.14:8000/v1,openrouter"):
+            with self.subTest(former=former):
+                manifest.write_text(json.dumps({"LLM": former, "SCANNERS": "none"}))
+                exported = subprocess.run(export, capture_output=True, text=True, check=True).stdout
+                self.assertEqual(exported, "export SCANNERS=none\n")
+        manifest.write_text(json.dumps({"LLM": "https://llm.example/v1"}))
+        exported = subprocess.run(export, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(exported, "export LLM=https://llm.example/v1\n", "a chain the operator chose is kept")
 
     def test_rollout_drops_the_retired_enriched_setting(self):
         host = self.host()

@@ -159,12 +159,15 @@ if ! getent passwd "$SERVICE_USER" >/dev/null; then
         --home-dir "$STATE_HOME" --shell /usr/sbin/nologin \
         --comment "Atomdrift postdoc" "$SERVICE_USER"
 fi
-# Scan may own the shared parent with mode 0750. Creating postdoc's home
-# does not repair that ancestor, so the new account cannot reach its home.
-# Allow traversal of this shared container, preserving its owner and existing
-# read/write permissions. Never change permissions on custom home ancestors.
+# The shared parent is root's: a legacy scan install left it scan-owned and
+# 0750. postdoc must be able to traverse it, and fletch trusts its download
+# cache only when no other user owns or can write a directory above it;
+# postdoc refuses to start otherwise. Each service keeps its own home
+# beneath (scan's is $STATE_PARENT/scan). Custom home ancestors are left alone.
 if [ "$STATE_HOME" = "$STATE_PARENT/postdoc" ]; then
     $SUDO mkdir -p "$STATE_PARENT"
+    $SUDO chown "root:$ROOT_GROUP" "$STATE_PARENT"
+    $SUDO chmod go-w "$STATE_PARENT"
     $SUDO chmod a+x "$STATE_PARENT"
 fi
 $SUDO install -d -m0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME"

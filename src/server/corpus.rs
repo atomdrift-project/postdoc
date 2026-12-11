@@ -48,6 +48,63 @@ const REST: Duration = Duration::from_secs(10);
 /// findings — kilobytes; this stops a peer streaming until memory runs out.
 const MAX_RECORD_BODY: usize = 16 * 1024 * 1024;
 
+/// How long one appeal attempt may take. Hopper's side is one idempotent row
+/// write, so a slower answer means hopper is unwell, and a customer is waiting
+/// on the far end of beamline.
+const APPEAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Largest appeal answer read: a status word, or an error code and message.
+const MAX_APPEAL_BODY: usize = 64 * 1024;
+
+/// Where an appealed verdict stands, as hopper reports it. A status outside
+/// this set is not an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AppealStatus {
+    /// Accepted for review.
+    Queued,
+    /// This organization's earlier appeal was reviewed, and the verdict stands.
+    Upheld,
+    /// The bytes are already ruled benign.
+    Cleared,
+    /// Hopper holds no verdict for these bytes to appeal.
+    Unanalyzed,
+}
+
+impl AppealStatus {
+    /// The wire spelling, the same one hopper uses.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Upheld => "upheld",
+            Self::Cleared => "cleared",
+            Self::Unanalyzed => "unanalyzed",
+        }
+    }
+}
+
+/// Who made an appeal: the organization, and either the customer token's
+/// fingerprint or, for a visitor to our own site, their address. Hopper keeps
+/// it for the operators who answer the appeal; it never reaches the review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Appellant {
+    pub(crate) oid: String,
+    pub(crate) token: Option<String>,
+    pub(crate) ip: Option<std::net::IpAddr>,
+}
+
+/// What hopper's primary said to an appeal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Appealed {
+    /// Answered within the contract.
+    Status(AppealStatus),
+    /// Refused as malformed (400), with hopper's error code and message.
+    Refused { code: String, message: String },
+    /// No usable answer: unreachable, too slow, or a reply outside the
+    /// contract. The cause names internal addresses: log it, do not serve it.
+    Unavailable(String),
+}
+
 /// Sample bytes hopper served, and their digest.
 #[derive(Debug)]
 pub(crate) struct Sample {
@@ -242,6 +299,100 @@ impl Corpus {
             }
         }
         Err(last)
+    }
+
+    /// File `who`'s false-positive appeal of `sha` with the primary, and report what it said, with its HTTP status when it
+    /// answered at all.
+    ///
+    /// The primary only, and regardless of whether it is resting from a failed
+    /// read: an appeal is a write, and a replica refuses writes. Hopper's write
+    /// is idempotent, so one retry on a refused connection or a 5xx is safe.
+    pub(crate) async fn appeal(&self, sha: &str, who: &Appellant) -> (Appealed, Option<u16>) {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            status: AppealStatus,
+        }
+        #[derive(serde::Deserialize)]
+        struct Refusal {
+            error: Detail,
+        }
+        #[derive(serde::Deserialize)]
+        struct Detail {
+            code: String,
+            message: String,
+        }
+
+        // `new` refuses to build a corpus without a primary, so this is only
+        // the type system not knowing that.
+        let Some(primary) = self.bases.first() else {
+            return (Appealed::Unavailable("no primary".into()), None);
+        };
+        let url = format!("{primary}/v1/triage/appeals");
+        let mut body = serde_json::json!({ "sha256": sha, "oid": who.oid });
+        if let Some(token) = &who.token {
+            body["token"] = token.as_str().into();
+        }
+        if let Some(ip) = who.ip {
+            body["ip"] = ip.to_string().into();
+        }
+        let mut retried = false;
+        loop {
+            let mut request = self.client.post(&url).timeout(APPEAL_TIMEOUT).json(&body);
+            if let Some(token) = scan::hopper::token() {
+                request = request.bearer_auth(token);
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) if error.is_connect() && !retried => {
+                    retried = true;
+                    tokio::time::sleep(READ_BACKOFF).await;
+                    continue;
+                }
+                Err(error) => {
+                    return (Appealed::Unavailable(format!("{url}: {error}")), None);
+                }
+            };
+            let status = response.status().as_u16();
+            if response.status().is_server_error() && !retried {
+                retried = true;
+                tokio::time::sleep(READ_BACKOFF).await;
+                continue;
+            }
+            let body = match status {
+                200 | 400 => crate::worker::read_capped(response, MAX_APPEAL_BODY).await,
+                // A 404 or 405 is a hopper from before appeals; every other
+                // status is hopper failing to take this one. Either way,
+                // nothing about the verdict.
+                _ => {
+                    return (
+                        Appealed::Unavailable(format!("{url} answered HTTP {status}")),
+                        Some(status),
+                    );
+                }
+            };
+            let outcome = match body {
+                Err(error) => Appealed::Unavailable(format!("{url}: {error:#}")),
+                Ok(body) if status == 200 => match serde_json::from_slice::<Reply>(&body) {
+                    Ok(reply) => Appealed::Status(reply.status),
+                    Err(error) => Appealed::Unavailable(format!(
+                        "{url} answered outside the appeal contract: {error}"
+                    )),
+                },
+                // A refusal that does not parse is still a refusal: the
+                // request was wrong, and asking again will not change that.
+                Ok(body) => match serde_json::from_slice::<Refusal>(&body) {
+                    Ok(Refusal { error }) => Appealed::Refused {
+                        code: error.code,
+                        message: error.message,
+                    },
+                    Err(_) => Appealed::Refused {
+                        code: String::new(),
+                        message: String::new(),
+                    },
+                },
+            };
+            return (outcome, Some(status));
+        }
     }
 
     /// The addresses to try, in order.

@@ -83,6 +83,28 @@ impl Outcomes {
     }
 }
 
+/// Every appeal answered, by outcome: hopper's status (queued, upheld, cleared,
+/// unanalyzed), `invalid` for a request refused before hopper was asked,
+/// `refused` for one hopper refused, and `unavailable` for one hopper never
+/// took. `unavailable` is the one to alert on: hopper sees only the appeals
+/// that reach it, so an appeal lost on the way is counted nowhere else.
+///
+/// A mutex for the same reason as [`Outcomes`]; appeals are rarer still.
+#[derive(Debug, Default)]
+pub(super) struct Appeals(Mutex<BTreeMap<&'static str, u64>>);
+
+impl Appeals {
+    pub(super) fn record(&self, outcome: &'static str) {
+        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *counts.entry(outcome).or_default() += 1;
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        let counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        counts.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+}
+
 /// Upper bounds of the phase-duration buckets, in milliseconds: from a
 /// replayed cache hit to an analysis that runs into the timeout.
 const PHASE_BOUNDS_MS: [u64; 14] = [
@@ -191,6 +213,18 @@ fn collect(state: &AppState) -> Vec<Family> {
         ));
     }
 
+    let mut appeals = Family::new(
+        "postdoc.appeals.answered",
+        "",
+        Kind::Counter,
+        "False-positive appeals answered, by outcome: hopper's status, invalid, refused, or unavailable.",
+    );
+    for (outcome, n) in state.appeals.snapshot() {
+        appeals
+            .points
+            .push((vec![("outcome", outcome.to_owned())], Point::Int(n)));
+    }
+
     let mut phases = Family::new(
         "postdoc.analysis.phase.duration",
         "s",
@@ -203,9 +237,47 @@ fn collect(state: &AppState) -> Vec<Family> {
             .push((vec![("phase", phase)], Point::Histogram(histogram)));
     }
 
+    // What the corpus spared: a dependency asked about before it was
+    // analyzed (by digest) or fetched (by package), and how many of those
+    // asks an answer settled. Beside the dependencies analyzed anyway, the
+    // share of dependency work the corpus saves.
+    let mut prechecked = Family::new(
+        "postdoc.dependencies.prechecked",
+        "",
+        Kind::Counter,
+        "Dependencies asked of the corpus before analysis (by sha256) or fetch (by purl), and those an answer spared.",
+    );
+    let (sha_asked, sha_spared) = scan::corpus_precheck::counters();
+    let (purl_asked, purl_spared) = scan::corpus_precheck::purl_counters();
+    for (by, outcome, n) in [
+        ("sha256", "asked", sha_asked),
+        ("sha256", "spared", sha_spared),
+        ("purl", "asked", purl_asked),
+        ("purl", "spared", purl_spared),
+    ] {
+        prechecked.points.push((
+            vec![("by", by.to_owned()), ("outcome", outcome.to_owned())],
+            Point::Int(n),
+        ));
+    }
+
     let mut families = vec![
         analyses,
+        appeals,
         phases,
+        prechecked,
+        Family {
+            points: vec![(
+                Vec::new(),
+                Point::Int(scan::fetch::payloads_analyzed_total()),
+            )],
+            ..Family::new(
+                "postdoc.dependencies.analyzed",
+                "",
+                Kind::Counter,
+                "Fetched dependencies analyzed here: what the corpus and the local caches did not spare.",
+            )
+        },
         Family::gauge(
             "postdoc.analyses.running",
             "",

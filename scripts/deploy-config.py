@@ -16,6 +16,20 @@ KEYS = ("BIND", "ALLOW_CIDR", "WORKERS", "DATA_DIR", "MAX_RSS_GB", "IDLE",
         "LLM", "LLM_MODEL", "MEMORY_MAX", "MEMORY_LOW", "IDLE_MEMORY_MAX", "NICE", "FEED",
         "TRAITS_DIR", "SCANNERS")
 
+# The settings the Makefile defaults. A deploy always sees them in its
+# environment, so the manifest keeps one only when the operator named it
+# (DEPLOY_NAMED); a default saved as a host's own setting would outlive every
+# later change to the default.
+DEFAULTED = ("LLM", "LLM_MODEL", "SCANNERS")
+
+# LLM chains that were once the Makefile's default and were saved into
+# manifests as if named, before only named settings were kept. A rollout
+# drops them, so the host follows today's default instead.
+FORMER_LLM_DEFAULTS = (
+    "http://10.9.8.149:8000/v1",
+    "https://llm.isotope13.ai/v1,http://10.9.8.14:8000/v1,openrouter",
+)
+
 
 def arguments(mode, url, home):
     for key in KEYS:
@@ -124,6 +138,9 @@ def health(token_file, bind, timeout, expect_idle="0"):
 
 
 def exports(settings):
+    if settings.get("LLM") in FORMER_LLM_DEFAULTS:
+        print("==> dropping a saved LLM chain that was only a former default: " + settings["LLM"], file=sys.stderr)
+        del settings["LLM"]
     for key in (*KEYS, "HOPPER", "HOPPER_REPLICA", "URL"):
         if key in settings:
             print("export " + key + "=" + shlex.quote(str(settings[key])))
@@ -191,9 +208,11 @@ def main():
         sys.stdout.buffer.write(plistlib.dumps(job))
     elif command == "save":
         mode, url = args
-        settings = {key: os.environ[key] for key in KEYS if key in os.environ}
-        # Addresses only when named, so a rollout follows a changed default.
-        named = os.environ.get("HOPPER_NAMED", "").split()
+        # Defaulted settings and addresses only when named, so a rollout
+        # follows a changed default.
+        named = os.environ.get("DEPLOY_NAMED", "").split()
+        settings = {key: os.environ[key] for key in KEYS
+                    if key in os.environ and (key not in DEFAULTED or key in named)}
         if "HOPPER" in named:
             settings["HOPPER" if mode == "serve" else "URL"] = url or "none"
         if "HOPPER_REPLICA" in named and mode == "serve":

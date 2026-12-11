@@ -152,7 +152,8 @@ Four properties are deliberate:
 `/_/health` stays open so tunnel and load-balancer probes work without a
 credential. It answers one word and nothing a token could unlock.
 
-Callers: beamline (`/v1/lookup`, `/v1/analyze`, `/v1/status`, `/_/stats`) and
+Callers: beamline (`/v1/lookup`, `/v1/analyze`, `/v1/status`, `/v1/appeal`,
+`/_/stats`) and
 promoter (`/_/health`, `/_/stats`, `POST /v1/analyze?full=1`), both with the
 token from `~/.tok/scan`. Hopper runs postdoc as a pull worker and never calls
 this API; forager talks only to hopper.
@@ -230,7 +231,8 @@ gets one answer and a caller need not know two services exist. Without
       "traits_version": "e9489",
       "traits_at": "2026-07-30T12:00:00Z",
       "analyzed_at": "2026-08-01T00:00:00Z",
-      "schema": 3
+      "ingested_at": "2026-07-29T18:20:00Z",
+      "schema": 4
     }
 
 `fires_at` is the level; `label` (a review's ruling) and `findings` say why,
@@ -239,10 +241,11 @@ name the rules behind the verdict and when they were written, so a reader
 with rules of its own (`atomscan` asking Uplink) can tell whether its rules
 would reach the same answer, or are older.
 
-`schema` is the version of the decision's shape, `3` today. From 2 on it
+`schema` is the version of the decision's shape, `4` today. From 2 on it
 changes only by adding a field or a value. In 3, a finding says where a rule
 matched (`file`, `off`, `line`), never what, and `reason` is only the
-interpreting model's sentence. See scan's `docs/SERVER_API.md` for the finding
+interpreting model's sentence. In 4, `ingested_at` says when the bytes were
+first received: by hopper, or when this server first judged them. See scan's `docs/SERVER_API.md` for the finding
 fields.
 
 One package answers with one object; a repeated `purl` answers with a
@@ -464,6 +467,31 @@ or `unknown`.
 400 for a malformed digest, PURL or URL, both `purl` and `url`, or no key at
 all.
 
+### `POST /v1/appeal`
+
+    POST /v1/appeal?sha256=<64hex>&oid=<org id>[&token=<16hex>|&ip=<addr>]      no body
+
+A customer's false-positive appeal. Beamline holds no hopper credential, so it
+forwards appeals here, and this server files them with hopper's primary
+(`--hopper`) as `POST /v1/triage/appeals` with `{"sha256", "oid", "token"?,
+"ip"?}` and the `~/.tok/hopper` token. `token` (the customer token's
+fingerprint) or `ip` (a visitor to our own site) says who appealed, for the
+operators who answer it; beamline sends at most one. Never a replica: an appeal is a write. No slot and no
+admission; each attempt has 5s, and a refused connection or a 5xx is retried
+once (hopper's write is idempotent).
+
+| Status | Body | When |
+| --- | --- | --- |
+| 200 | `{"status": S, "sha256"}` | hopper answered `S`: `queued`, `upheld`, `cleared` or `unanalyzed` |
+| 200 | `{"status": "unavailable", "sha256", "cause": "unreachable"}` | no hopper configured, unreachable, slow, any non-200 but 400 (a 404 or 405 from an older hopper included), or a status outside the four |
+| 400 | `missing_sha256`, `invalid_sha256`, `invalid_oid`, `invalid_token`, `invalid_ip` | validated here before hopper is asked; `sha256` is 64 hex (lowercased), `oid` 1-64 of `[A-Za-z0-9._:-]`, `token` 16 lowercase hex, `ip` an address (IPv4-mapped sent as IPv4), not with `token` |
+| 400 | hopper's code (`invalid_appeal` when it is not one of the above) | hopper refused the request |
+
+A hopper outage is `unavailable` at 200, never a 404 or a 5xx: beamline reads a
+worker's 404 as a missing route and a 5xx as a broken worker, and would take a
+healthy analyzer out of the fleet for hopper's failure. Each appeal logs one
+line with `sha256`, `oid`, `outcome`, `hopper_status` and `ms`; failures at warn.
+
 ### `GET /_/health`
 
 Readiness, in one word, as `text/plain`. The only route that does not require
@@ -536,7 +564,7 @@ then cancels the analyses still running (a streamed caller gets `unavailable`)
 and closes what remains 15s later. A connection that sends no request header
 within 30s is closed; at most 1024 are served at once.
 
-`/v1/lookup` and `/v1/analyze` errors carry a stable code:
+`/v1/lookup`, `/v1/analyze` and `/v1/appeal` errors carry a stable code:
 
     {"error": {"code": "invalid_purl", "message": "not a package URL"}}
 
