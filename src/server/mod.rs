@@ -10,7 +10,8 @@
 //!   GET  /_/stats       — live routing signals
 //!   GET  /v1/status     — whether an analysis of an artifact is running
 //!                       (beamline's reconnect routing)
-//!   GET  /v1/lookup     — decisions for one or many artifacts (no slot)
+//!   GET  /v1/lookup     — decisions for one or many artifacts (no slot);
+//!                       a package's lists every file of its release
 //!   POST /v1/analyze    — a decision (the full result with `?full=1`),
 //!                       streamed if the analysis is slow
 //!
@@ -29,6 +30,7 @@ mod idle;
 mod latency;
 mod memcap;
 mod metrics;
+mod release;
 mod v1;
 
 pub(crate) use acl::{Cidr, TokenDigest, parse_cidr_list};

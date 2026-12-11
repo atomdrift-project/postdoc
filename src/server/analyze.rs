@@ -6,9 +6,11 @@
 //! completion log and the `/_/stats` figures are one code path, not three
 //! copies that drift.
 
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tokio::runtime::Handle;
@@ -20,6 +22,7 @@ use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestG
 use postdoc::scanners::{Input, Scanners};
 use scan::analysis::{Analysis, ModelResources, RequestPhase, Timeline};
 use scan::engine::{HopperRoute, ScanResult};
+use scan::model::{Classification, Level};
 use scan::server::locate::Reached;
 use scan::upload::{Origin, Uploader};
 
@@ -207,8 +210,11 @@ impl Leader {
         // fallback makes from the blocking thread.
         let runtime = Handle::current();
         let tracker = phase.clone();
+        let refresh = self.follow.refresh;
         let work = move || {
-            let analysis = Analysis {
+            // A factory, not one value: a PURL analyzes every file of its
+            // release, each under the same request context.
+            let analysis = || Analysis {
                 cancellation: Some(&cancellation),
                 phase: Some(&tracker),
                 follow: policy,
@@ -235,18 +241,19 @@ impl Leader {
                     &filename,
                     bytes,
                     source_url.as_deref(),
-                    analysis,
+                    analysis(),
                     hopper,
                     &scanners,
                 ),
                 Job::Purl(purl) => classify_purl(
                     &purl,
-                    analysis,
+                    &analysis,
+                    refresh,
                     hopper,
                     corpus.as_deref().map(|corpus| (corpus, &runtime)),
                     &scanners,
                 ),
-                Job::Url(url) => classify_url(&url, analysis, hopper, &scanners),
+                Job::Url(url) => classify_url(&url, analysis(), hopper, &scanners),
             }
         };
         let freeze = super::idle::freezes_worker(self.origin.as_ref().map(Origin::as_str));
@@ -588,21 +595,27 @@ pub(super) fn upload_artifact(
     .next()
 }
 
-/// Fetch the PURL's artifact (and its registry record), then classify. Scan
-/// looks up provenance itself — beamline does not supply it.
+/// Fetch the PURL's artifact (and its registry record), then classify — and,
+/// when the PURL names a whole release, every other file the release ships.
+/// The worst of them is returned; each of the others is filed (index and
+/// hopper) under its own digest as soon as it is outranked. Scan looks up
+/// provenance itself — beamline does not supply it.
 ///
-/// `corpus` comes with the runtime it is read on: the registry fallback asks
-/// hopper what it holds, and this runs on a blocking thread.
-fn classify_purl(
+/// `template` builds each file's analysis. `corpus` comes with the runtime it
+/// is read on: the registry fallback asks hopper what it holds, and this runs
+/// on a blocking thread.
+fn classify_purl<'a>(
     purl: &str,
-    template: Analysis<'_>,
+    template: &dyn Fn() -> Analysis<'a>,
+    refresh: bool,
     hopper: Option<(&Uploader, Option<&Origin>)>,
     corpus: Option<(&Corpus, &Handle)>,
     scanners: &Scanners,
 ) -> anyhow::Result<ScanResult> {
     use fletch::RefLocator;
 
-    let phase = template.phase;
+    let first = template();
+    let (phase, cancellation) = (first.phase, first.cancellation);
     let mark = |name: &str| {
         if let Some(p) = phase {
             p.set(name);
@@ -659,7 +672,7 @@ fn classify_purl(
             Analysis {
                 label: &name,
                 root_registry: registry_provenance.as_ref(),
-                ..template
+                ..first
             },
         )?;
         result.hopper_route = hopper_route;
@@ -668,23 +681,214 @@ fn classify_purl(
 
     mark("purl:payload");
     let (bytes, name, rec) = fetched?;
+    let artifact = Artifact {
+        bytes,
+        name: &name,
+        rec: &rec,
+        registry: registry_provenance.as_ref(),
+    };
+    let mut worst = classify_artifact(artifact, first, hopper, scanners)?;
+
+    // A PURL that selects one file of its release (a `file_name`, a
+    // `checksum`, a subpath) asks about that file alone.
+    if !names_release(purl) {
+        return Ok(worst);
+    }
+    let candidates = match scan::fetch::release_artifacts(purl) {
+        Ok(matrix) => matrix.candidates,
+        Err(error) => {
+            tracing::warn!(purl, error = %format!("{error:#}"), "release lists no other files; judged by the one fetched");
+            return Ok(worst);
+        }
+    };
+    // The file the fetch above chose, by the name its release lists it under:
+    // filed under that name if another file turns out worse.
+    let mut worst_purl = candidates
+        .iter()
+        .find(|candidate| candidate.preferred)
+        .and_then(|candidate| candidate.artifact_purl.clone());
+    let mut seen = HashSet::from([worst.sha256.clone()]);
+    let (mut judged, mut skipped) = (1_usize, 0_usize);
+    // The other files, in the release's order: not the one judged above, nor
+    // one whose listed digest is a file already judged. A file whose listed
+    // digest disagrees with one the PURL declares is not the PURL's to judge.
+    let wanted: Vec<String> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            !candidate.preferred
+                && !candidate.checksum_mismatch
+                && !candidate
+                    .checksums
+                    .get("sha256")
+                    .is_some_and(|sha| seen.contains(&sha.to_ascii_lowercase()))
+        })
+        .filter_map(|candidate| {
+            if candidate.artifact_purl.is_none() {
+                tracing::warn!(purl, file = %candidate.file_name, "release file has no PURL to fetch it by; not judged");
+                skipped += 1;
+            }
+            candidate.artifact_purl
+        })
+        .collect();
+    let cancelled = || cancellation.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    mark("purl:release-files");
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        // The next file downloads while this one is analyzed: the network
+        // time hides behind the analysis, which judges one file at a time
+        // under the request's one slot. Only the file being analyzed and the
+        // one downloading are in memory; a release can be gigabytes of wheels.
+        let download = |file_purl: String| {
+            let locator = RefLocator::Purl(file_purl.clone());
+            let handle = std::thread::Builder::new()
+                .name("purl-prefetch".to_string())
+                .spawn_scoped(scope, move || scan::fetch::fetch_one(locator, false));
+            (file_purl, handle)
+        };
+        let mut wanted = wanted.into_iter();
+        let mut next = wanted.next().map(download);
+        while let Some((file_purl, handle)) = next.take() {
+            let fetched = match handle {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("release file download panicked"))),
+                // Could not spawn a thread: fetch inline.
+                Err(_) => scan::fetch::fetch_one(RefLocator::Purl(file_purl.clone()), false),
+            };
+            if cancelled() {
+                anyhow::bail!("analysis cancelled");
+            }
+            next = wanted.next().map(download);
+            // Siblings fail open, one at a time: a file that cannot be
+            // fetched or analyzed is logged and the release is answered by
+            // the files that could. Before every file was judged, none of
+            // these were.
+            let judged_file = fetched.and_then(|(bytes, name, rec)| {
+                let artifact = Artifact {
+                    bytes,
+                    name: &name,
+                    rec: &rec,
+                    registry: registry_provenance.as_ref(),
+                };
+                classify_artifact(artifact, template(), hopper, scanners)
+            });
+            let result = match judged_file {
+                Ok(result) => result,
+                Err(error) if cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(purl, file = %file_purl, error = %format!("{error:#}"), "release file not judged; answering without it");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if !seen.insert(result.sha256.clone()) {
+                continue;
+            }
+            judged += 1;
+            tracing::info!(
+                purl,
+                file = %file_purl,
+                sha256 = %result.sha256,
+                level = %result.level,
+                classification = ?result.classification,
+                "release file judged"
+            );
+            let graded = |r: &ScanResult| (r.level, r.classification);
+            let (outranked, outranked_purl) = if outranks(graded(&result), graded(&worst)) {
+                (
+                    std::mem::replace(&mut worst, result),
+                    worst_purl.replace(file_purl),
+                )
+            } else {
+                (result, Some(file_purl))
+            };
+            file_outranked(outranked, outranked_purl.as_deref(), refresh, hopper);
+        }
+        Ok(())
+    })?;
+    tracing::info!(
+        purl,
+        judged,
+        skipped,
+        worst = worst_purl.as_deref().unwrap_or(purl),
+        sha256 = %worst.sha256,
+        level = %worst.level,
+        "release judged by its worst file"
+    );
+    Ok(worst)
+}
+
+/// Whether `purl` names a whole release rather than one file of it: no
+/// qualifier or subpath of it selects bytes within the release. The same
+/// test the verdict index applies before it lets a verdict answer for a
+/// release.
+pub(super) fn names_release(purl: &str) -> bool {
+    fletch::purl::normalize(purl)
+        .is_some_and(|full| fletch::purl::identity(purl).is_some_and(|bare| bare == full))
+}
+
+/// Whether a file graded `a` (its level and class) is worse than one graded
+/// `b`: a tighter level, else on an equal footing a graver class. A tie keeps
+/// `b`, the file found first.
+fn outranks(a: (Level, Classification), b: (Level, Classification)) -> bool {
+    graver(a.0, b.0) || (!graver(b.0, a.0) && a.1 > b.1)
+}
+
+/// File a release file that another file of its release outranked: its
+/// verdict in the index and on hopper, under its own digest and its own
+/// file's PURL. That PURL selects the file, so the index never lets it
+/// answer for the release, which is the worst file's to answer.
+fn file_outranked(
+    mut result: ScanResult,
+    purl: Option<&str>,
+    refresh: bool,
+    hopper: Option<(&Uploader, Option<&Origin>)>,
+) {
+    index_verdict(&result, purl, None, refresh);
+    if let Some((uploader, origin)) = hopper {
+        renew(uploader, &mut result, purl.map(str::to_owned), origin);
+    }
+}
+
+/// One fetched file of a release, with the registry record of the release.
+struct Artifact<'r> {
+    bytes: Vec<u8>,
+    name: &'r str,
+    rec: &'r fletch::fetch::FetchRecord,
+    registry: Option<&'r scan::provenance::RegistryProvenance>,
+}
+
+/// Classify one fetched file, run the scanners over it, then offer it to
+/// hopper.
+fn classify_artifact(
+    artifact: Artifact<'_>,
+    template: Analysis<'_>,
+    hopper: Option<(&Uploader, Option<&Origin>)>,
+    scanners: &Scanners,
+) -> anyhow::Result<ScanResult> {
+    let Artifact {
+        bytes,
+        name,
+        rec,
+        registry,
+    } = artifact;
+    let phase = template.phase;
     let bytes = bytes::Bytes::from(bytes);
     let mut result = scan::analysis::classify_bytes(
         bytes.clone(),
         Analysis {
-            label: &name,
-            root_registry: registry_provenance.as_ref(),
+            label: name,
+            root_registry: registry,
             ..template
         },
     )?;
-    // Not on the registry fallback above: that is the registry's document,
-    // not the artifact, and its verdict is redirected or suppressed.
+    // Not on the registry fallback: that is the registry's document, not the
+    // artifact, and its verdict is redirected or suppressed.
     timed(phase, "scanners", || {
         scanners.run(
             &mut result,
             Input::Bytes {
                 bytes: &bytes,
-                name: &name,
+                name,
             },
         );
     });
@@ -703,12 +907,12 @@ fn classify_purl(
         timed(phase, "hopper:offer", || {
             uploader.submit_artifacts(
                 scan::engine::collect_upload_artifacts(
-                    Path::new(&name),
+                    Path::new(name),
                     &result.sha256,
                     result.size_bytes,
                     scan::engine::upload_collector(),
-                    registry_provenance.as_ref(),
-                    Some(&rec),
+                    registry,
+                    Some(rec),
                 ),
                 origin,
             );
@@ -816,6 +1020,43 @@ fn offer_registry_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worst file of a release is the one with the tightest level; only
+    /// files the levels cannot tell apart are told apart by class.
+    #[test]
+    fn a_release_file_outranks_by_level_then_class() {
+        use Classification::{Benign, Hostile, Suspicious};
+        assert!(outranks((Level::At(3), Hostile), (Level::At(30), Hostile)));
+        assert!(!outranks((Level::At(30), Hostile), (Level::At(3), Hostile)));
+        assert!(outranks((Level::At(900), Benign), (Level::Clean, Benign)));
+        assert!(
+            outranks((Level::Manual, Suspicious), (Level::Manual, Benign)),
+            "without levels, the graver class"
+        );
+        assert!(
+            !outranks((Level::Clean, Hostile), (Level::At(3), Benign)),
+            "a level that fires outranks a class beside one that does not"
+        );
+        assert!(
+            !outranks((Level::At(3), Hostile), (Level::At(3), Hostile)),
+            "a tie keeps the file found first"
+        );
+    }
+
+    /// A PURL that selects one file asks about that file alone; only a bare
+    /// release has other files to judge.
+    #[test]
+    fn only_a_bare_release_names_the_release() {
+        assert!(names_release("pkg:pypi/requests@2.32.3"));
+        assert!(names_release("pkg:npm/left-pad@1.3.0"));
+        assert!(!names_release(
+            "pkg:pypi/requests@2.32.3?file_name=requests-2.32.3.tar.gz"
+        ));
+        assert!(!names_release(&format!(
+            "pkg:npm/left-pad@1.3.0?checksum=sha256:{}",
+            "a".repeat(64)
+        )));
+    }
 
     /// Serve one canned HTTP response to the next connection, standing in for
     /// hopper's `/v1/lookup`.

@@ -394,6 +394,44 @@ analysis continues regardless — it is not that connection's to lose —
 and a caller that reconnects joins the run already in progress rather
 than starting a second one.
 
+### A PURL's release
+
+A versioned PURL names a release, and a release can ship several files: a
+wheel per platform beside a source distribution, a gem per platform. An
+analysis of a PURL that names the whole release judges every file the
+registry lists for it, analyzed one after another under the request's one
+slot. The file a fetch of the PURL would choose goes first, exactly as
+before; each other file is fetched by its own PURL (`?file_name=…`, which
+carries the registry's checksum), analyzed, and offered to hopper with its
+verdict. The next file downloads while one is analyzed, so a release's
+network time hides behind its analysis without holding the whole release in
+memory. The answer is the worst file; every other file's verdict is filed under its own
+digest. A file that cannot be fetched or analyzed is logged
+(`release file not judged`) and the release is answered by the files that
+could be. A PURL that selects one file (`file_name`, `checksum`) is about
+that file alone. `atomscan purl` still judges the one file it would fetch.
+
+### A release's files
+
+A package's answer, from `/v1/lookup` and `/v1/analyze` alike, adds `files`:
+one decision per file the registry lists for the release, each with its
+`file_name` (and `yanked: true` for a withdrawn one).
+
+- The listing comes from the registry, through the blob cache. Each file is
+  then looked up by the sha256 the registry publishes for it, through the
+  index, the filters and the corpus, by digest alone: named by PURL too, the
+  corpus would answer an unseen digest with the release's worst file. A file
+  with no published sha256 is `unanalyzed`. A release of one file reuses the
+  release's answer.
+- The top level is the worst file. A file graded worse than the release's
+  answer on record replaces it.
+- `files` is absent from `sha256` and `url` answers, from a versionless
+  PURL's (its newest analysis need not be of the release the registry now
+  calls newest), and when the registry cannot list the release.
+- `/v1/analyze` answers from what is held only when every file with a
+  published digest is answered; otherwise it analyzes.
+- `full=1` is unchanged: the full result of the analysis.
+
 ### `GET /v1/status`
 
 `?sha256=…`, `?purl=…` or `?url=…`; `sha256` may accompany either of the

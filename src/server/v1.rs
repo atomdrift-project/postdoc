@@ -18,6 +18,7 @@ use super::analyze::{self, Job, RequestFollow};
 use super::error::ApiError;
 use super::flight::{Attachment, FlightKey, Outcome};
 use super::handlers::sanitize_upload_filename;
+use super::release;
 use scan::corpus_precheck::same_analyzer;
 use scan::server::decision::{FprSelection, V1Decision};
 use scan::server::locate::{
@@ -242,6 +243,8 @@ struct V1Analyze {
     /// that its User-Agent's product token. Sent with every artifact the
     /// analysis files in hopper.
     origin: Option<Origin>,
+    /// For a package, the release its answer lists the files of.
+    release: Option<release::Release>,
 }
 
 impl V1Analyze {
@@ -356,6 +359,9 @@ impl V1Analyze {
                 ));
             }
         };
+        let release = purl
+            .as_ref()
+            .map(|(_, key)| release::Release::new(state.corpus.clone(), key.clone(), q.fresh));
         Ok(Self {
             request_id,
             started,
@@ -365,6 +371,7 @@ impl V1Analyze {
             purl,
             url,
             origin,
+            release,
         })
     }
 
@@ -858,19 +865,32 @@ async fn analyze_purl(state: &Arc<AppState>, req: &V1Analyze) -> Response {
         let (decided, source) =
             decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
         let decided = decided.asked_about(Some(&asked));
-        if decided.is_answerable() {
-            tracing::info!(
-                id = request_id,
-                purl = %purl,
-                ms = req.elapsed_ms(),
-                kind = if decided.is_verdict() { "verdict" } else { "derived" },
-                "--> POST /v1/analyze (answered from what we already knew; no slot spent)"
-            );
-            let mut resp = answered(decided, source, req.elapsed_ms());
-            resp.extensions_mut().insert(Subject::purl(&purl, None));
-            return resp;
+        let kind = if decided.is_verdict() {
+            "verdict"
+        } else {
+            "derived"
+        };
+        if !decided.is_answerable() {
+            tracing::info!(id = request_id, purl = %purl, "no verdict held; analyzing");
+        } else {
+            match release::held(req.release.as_ref(), decided, req.budget, &asked).await {
+                Ok(answer) => {
+                    tracing::info!(
+                        id = request_id,
+                        purl = %purl,
+                        ms = req.elapsed_ms(),
+                        kind,
+                        "--> POST /v1/analyze (answered from what we already knew; no slot spent)"
+                    );
+                    let mut resp = answered(answer, source, req.elapsed_ms());
+                    resp.extensions_mut().insert(Subject::purl(&purl, None));
+                    return resp;
+                }
+                Err(unsettled) => {
+                    tracing::info!(id = request_id, purl = %purl, unsettled, "files of the release are unanalyzed; analyzing")
+                }
+            }
         }
-        tracing::info!(id = request_id, purl = %purl, "no verdict held; analyzing");
     }
 
     // Admitted only once it has to analyze: there is no body to protect, and
@@ -917,7 +937,7 @@ fn refused(req: &V1Analyze, refusal: &ApiError) -> Response {
 }
 
 /// A decision answered without an analysis.
-fn answered(decided: V1Decision, source: Source, elapsed_ms: u64) -> Response {
+fn answered(decided: impl serde::Serialize, source: Source, elapsed_ms: u64) -> Response {
     let mut resp = Json(decided).into_response();
     resp.headers_mut().insert("X-Total-Ms", elapsed_ms.into());
     resp.headers_mut().insert("X-Scan-Source", source.into());
@@ -932,7 +952,7 @@ fn answered(decided: V1Decision, source: Source, elapsed_ms: u64) -> Response {
 /// what the caller typed and what the answer is spelled with, and `subject`
 /// labels logs and progress — the digest, when an upload named no coordinate
 /// at all.
-enum Named {
+pub(super) enum Named {
     /// A package: `key` is the normalized coordinate, `asked` the caller's.
     Purl { key: String, asked: String },
     /// An exact URL, keyed and answered as given.
@@ -1035,6 +1055,8 @@ struct V1Framing {
     follow: Option<String>,
     /// Whether the answer is the full result rather than the decision.
     full: bool,
+    /// For a package, the release its answer lists the files of.
+    release: Option<release::Release>,
 }
 
 /// Answer within the grace window if the analysis lands inside it, otherwise
@@ -1046,13 +1068,26 @@ async fn answer(req: &V1Analyze, attachment: Attachment, named: Named) -> Respon
         started: req.started,
         follow: req.follow.policy.follow_name(),
         full: req.q.full,
+        release: req.release.clone(),
     };
     // Inside the grace window the ordinary response still applies, which is
     // what keeps `429 At capacity` a real 429 the router can act on rather than
     // a decision buried in a 200 body.
     let waited = tokio::time::timeout(V1_ANALYZE_GRACE, attachment.flight().wait()).await;
     match waited {
-        Ok(outcome) => outcome_response(&outcome, &named, &framing, !attachment.leads()),
+        Ok(outcome) => {
+            let answer = match outcome.as_ref() {
+                Outcome::Report(result) if !framing.full => {
+                    let decided = named.decision(result, framing.budget);
+                    Some(
+                        release::finish(framing.release.as_ref(), &named, decided, framing.budget)
+                            .await,
+                    )
+                }
+                _ => None,
+            };
+            outcome_response(&outcome, answer, &named, &framing, !attachment.leads())
+        }
         Err(_) => {
             tracing::info!(id = req.request_id, subject = %named.subject(), "answering as a stream");
             streamed(attachment, named, framing)
@@ -1073,10 +1108,11 @@ fn full_result(
     })
 }
 
-/// A finished analysis, as a decision, or as the full result when that was
-/// asked for.
+/// A finished analysis, as a decision (`answer`, when it is already
+/// finished), or as the full result when that was asked for.
 fn outcome_response(
     outcome: &Outcome,
+    answer: Option<release::WithFiles>,
     named: &Named,
     framing: &V1Framing,
     shared: bool,
@@ -1098,7 +1134,9 @@ fn outcome_response(
                     },
                 )
             } else {
-                Json(named.decision(result, framing.budget)).into_response()
+                let answer =
+                    answer.unwrap_or_else(|| named.decision(result, framing.budget).into());
+                Json(answer).into_response()
             };
             resp.headers_mut().insert(
                 "X-Total-Ms",
@@ -1214,6 +1252,7 @@ fn streamed(attachment: Attachment, named: Named, framing: V1Framing) -> Respons
         started,
         follow,
         full,
+        release,
     } = framing;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     let canonical = named.key().map(str::to_owned);
@@ -1253,10 +1292,11 @@ fn streamed(attachment: Attachment, named: Named, framing: V1Framing) -> Respons
                             let _ = tx.send(Ok(bytes::Bytes::from(body))).await;
                             return;
                         }
-                        Err(_) => named.unavailable(),
+                        Err(_) => named.unavailable().into(),
                     }
                 } else {
-                    named.decision(result, budget)
+                    let decided = named.decision(result, budget);
+                    release::finish(release.as_ref(), &named, decided, budget).await
                 }
             }
             Outcome::Failed(refusal) if refusal.status == StatusCode::TOO_MANY_REQUESTS => {
@@ -1298,7 +1338,7 @@ fn streamed(attachment: Attachment, named: Named, framing: V1Framing) -> Respons
                 // changes is that `reason` says whose failure it was, which
                 // beamline already relays verbatim.
                 let reason = unretrievable_reason(refusal.status);
-                named.unavailable().because(reason)
+                named.unavailable().because(reason).into()
             }
         };
         v1_send(&tx, &decided).await;
@@ -1401,10 +1441,7 @@ pub(super) async fn v1_lookup(
 async fn v1_lookup_inner(state: &Arc<AppState>, q: &V1LookupQuery) -> Result<Response, ApiError> {
     let budget = q.budget()?;
     let ask = Ask::parse(&q.sha256, &q.purl, &q.url)?;
-    let (answer, source) = ask.answer(state.corpus.as_ref(), budget, q.fresh).await;
-    let mut resp = Json(answer).into_response();
-    resp.headers_mut().insert("X-Scan-Source", source.into());
-    Ok(resp)
+    Ok(release::lookup(ask, state.corpus.as_ref(), budget, q.fresh).await)
 }
 
 #[cfg(test)]
@@ -1468,16 +1505,26 @@ mod tests {
         ] {
             index.alias_url(url, &sha);
             let key = Key::parse(None, None, Some(url)).expect("valid url");
-            let (decided, source) =
-                decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
+            let (decided, source) = decide(
+                state.corpus.as_deref(),
+                &key,
+                FprSelection::Exact(25),
+                false,
+            )
+            .await;
             assert!(decided.is_answerable(), "{url}: answered from the index");
             assert_eq!(wire(&decided)["sha256"], sha.as_str(), "{url}");
             assert_eq!(source, Source::Index, "{url}");
         }
         let unseen = Key::parse(None, None, Some("https://example.com/never-analyzed.tgz"))
             .expect("valid url");
-        let (decided, _) =
-            decide(state.corpus.as_deref(), &unseen, FprSelection::Exact(25), false).await;
+        let (decided, _) = decide(
+            state.corpus.as_deref(),
+            &unseen,
+            FprSelection::Exact(25),
+            false,
+        )
+        .await;
         assert!(!decided.is_answerable(), "an unseen URL is not answered");
         Ok(())
     }
@@ -1507,7 +1554,13 @@ mod tests {
             ..super::super::ServerConfig::default()
         })?;
         let key = Key::parse(Some(&"f3".repeat(32)), None, None).expect("valid sha");
-        decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
+        decide(
+            state.corpus.as_deref(),
+            &key,
+            FprSelection::Exact(25),
+            false,
+        )
+        .await;
         decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), true).await;
         task.abort();
         let queries = queries.lock().expect("query log").clone();
@@ -1523,8 +1576,13 @@ mod tests {
     async fn an_unanswered_row_credits_no_layer() -> anyhow::Result<()> {
         let (_router, state) = super::super::assemble(super::super::ServerConfig::default())?;
         let key = Key::parse(Some(&"f4".repeat(32)), None, None).expect("valid sha");
-        let (decided, source) =
-            decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
+        let (decided, source) = decide(
+            state.corpus.as_deref(),
+            &key,
+            FprSelection::Exact(25),
+            false,
+        )
+        .await;
         assert_eq!(wire(&decided)["decision"], "unanalyzed");
         assert_eq!(source, Source::None);
         Ok(())
@@ -1583,8 +1641,13 @@ mod tests {
             held(index, &key, false).is_some(),
             "standalone workers retain local lookups"
         );
-        let (single, _) =
-            decide(state.corpus.as_deref(), &key, FprSelection::Exact(25), false).await;
+        let (single, _) = decide(
+            state.corpus.as_deref(),
+            &key,
+            FprSelection::Exact(25),
+            false,
+        )
+        .await;
         assert_eq!(wire(&single)["fires_at"], 0);
         assert_eq!(wire(&single)["sha256"], critical_sha.as_str());
         let (scan::server::locate::Answer::Many(batch), _) = Ask::Many(vec![key.clone(), key])
@@ -1603,8 +1666,13 @@ mod tests {
             "single and batch lookups must reach the corpus"
         );
         let exact = Key::parse(Some(&clean_sha), Some(purl), None).expect("valid keys");
-        let (decision, _) =
-            decide(state.corpus.as_deref(), &exact, FprSelection::Exact(25), false).await;
+        let (decision, _) = decide(
+            state.corpus.as_deref(),
+            &exact,
+            FprSelection::Exact(25),
+            false,
+        )
+        .await;
         assert_eq!(wire(&decision)["fires_at"], -1);
         assert_eq!(wire(&decision)["sha256"], clean_sha.as_str());
         assert_eq!(
