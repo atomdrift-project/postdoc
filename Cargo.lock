@@ -2712,7 +2712,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 [[package]]
 name = "isomer"
 version = "0.5.0"
-source = "git+https://github.com/atomdrift-project/isomer.git#b67606e1cfb31641b0ca49b3a152a687b053296a"
+source = "git+https://github.com/atomdrift-project/isomer.git#da6714489f8d2a47b43eae7618f6fad814f50c4b"
 dependencies = [
  "anyhow",
  "atomdrift-scan",
