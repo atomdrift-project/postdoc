@@ -1603,6 +1603,14 @@ struct ClaimJob {
     /// here on the claim it already has to send.
     #[serde(default)]
     has_provenance: bool,
+    /// Whether the sample is bytes a scan downloaded from a URL. That scan
+    /// followed the sample's URLs as deep as its policy allowed, so this one
+    /// does not follow them again: every scan would start a new chain, and a
+    /// page that names its own URL (an error page with a nonce) was fetched
+    /// forever, each copy a new sample. Absent from an older hopper, which is
+    /// the same as false.
+    #[serde(default)]
+    fetched: bool,
     /// Which of hopper's claim tiers this job came from ("sighted",
     /// "unanalyzed", "stale_traits", ...). Empty from a hopper that predates
     /// sending it, which is treated as ordinary work.
@@ -4308,6 +4316,7 @@ async fn run_job(
         let phase = phase.clone();
         let label = Arc::clone(&label);
         let sha_short = Arc::clone(&sha_short);
+        let fetched = job.fetched;
         tokio::task::spawn_blocking(move || {
             // Runs on a tokio blocking thread; cleave's `par_iter` fan-out
             // work-steals across the process-global rayon pool. Lifecycle logs
@@ -4333,6 +4342,7 @@ async fn run_job(
                 started_total = started,
                 rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss / MIB),
                 commit_mb = cleave::memory_tracker::current_commit().map(|c| c / MIB),
+                fetched,
                 "analysis starting on worker thread",
             );
             // Record this analysis as in flight so the SIGABRT handler can name
@@ -4360,6 +4370,14 @@ async fn run_job(
                 cancellation: Some(&cancel),
                 phase: Some(&phase),
                 root_registry: root_registry.as_ref(),
+                follow: if fetched {
+                    scan::fetch::FetchPolicy {
+                        urls: false,
+                        ..resources.fetch
+                    }
+                } else {
+                    resources.fetch
+                },
                 deps_for_upload: true,
                 upload: true,
                 cpu_lease,
@@ -5081,6 +5099,26 @@ async fn next_chunk(resp: &mut reqwest::Response, stall: Duration) -> Result<Opt
     }
 }
 
+/// The blocking client a dependency sync uploads through. It is scan's hopper
+/// client under postdoc's name: hopper files an upload under the client that
+/// sent it, and scan's own client says `atomdrift-scan`, as a person's
+/// `atomscan --hopper` run does. The timeouts are scan's.
+fn dependency_http() -> Option<&'static reqwest::blocking::Client> {
+    static HTTP: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(crate::USER_AGENT)
+            .build()
+            .map_err(|e| {
+                tracing::error!(error = %format!("{e:#}"), "cannot build the dependency-sync HTTP client; dependencies will not reach hopper");
+            })
+            .ok()
+    })
+    .as_ref()
+}
+
 /// Written out so the bearer token can never reach a log line or a panic
 /// message through a `{:?}`.
 impl std::fmt::Debug for Hopper {
@@ -5444,7 +5482,7 @@ impl Hopper {
         let base = self.base.to_string();
         let worker = self.worker.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let Some(client) = hopper::http() else {
+            let Some(client) = dependency_http() else {
                 return;
             };
             let cache = scan::fetch::open_blob_cache().ok();
@@ -6554,6 +6592,7 @@ mod tests {
             size_bytes,
             file_type: "data".to_string(),
             has_provenance: false,
+            fetched: false,
             tier: String::new(),
             has_llm_input: false,
         }
@@ -7646,6 +7685,7 @@ mod tests {
                 size_bytes,
                 file_type: "data".to_string(),
                 has_provenance: false,
+                fetched: false,
                 tier: tier.to_string(),
                 has_llm_input: false,
             },
@@ -9073,6 +9113,19 @@ mod tests {
         .unwrap();
         assert!(jobs.jobs[0].has_llm_input);
         assert!(!jobs.jobs[1].has_llm_input, "absent is false");
+    }
+
+    #[test]
+    fn a_claim_says_whether_a_scan_fetched_the_sample() {
+        let jobs: ClaimResponse = serde_json::from_str(
+            r#"{"jobs":[
+                {"sha256":"a","path":"p","size_bytes":1,"fetched":true},
+                {"sha256":"b","path":"p","size_bytes":1}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(jobs.jobs[0].fetched);
+        assert!(!jobs.jobs[1].fetched, "absent is false");
     }
 
     #[test]
