@@ -447,12 +447,14 @@ Ordering is the point:
 1. **Hopper, and it is a hard gate.** If the queue does not come back, no
    worker or server is touched. A fleet redeployed against a dead queue is a
    fleet that claims nothing and looks fine doing it.
-2. **Workers, in batches.** Losing some of them costs throughput and nothing
-   else. `BATCH=0` does all at once. Authentication is serialized inside a
-   batch and the deploys are not, which is what SSH multiplexing buys: one
-   touch of a hardware key per host, not per command.
+2. **Workers, all at once.** Losing some of them costs throughput and nothing
+   else. Authentication is serialized and the deploys are not, which is what
+   SSH multiplexing buys: one touch of a hardware key per host, not per
+   command.
 3. **Servers, one at a time, each gated before the next.** They answer live
-   traffic. `SERVER_BATCH=0` deploys them together and skips the gate.
+   traffic. `BATCH=1` deploys them all at once, the way workers go, and checks
+   each one's health afterwards; an unhealthy server is reported, not a reason
+   to stop.
 
 **Discovery** reads hopper's `workers` table for anything that checked in
 within `DAYS`. A server is told from a worker by the `-idle` suffix its

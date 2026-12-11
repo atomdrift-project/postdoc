@@ -7,10 +7,11 @@
 #
 # Ordering is the point. Hopper is a hard gate: if the queue does not come back
 # no worker or server is touched, because a fleet redeployed against a dead
-# queue is a fleet that claims nothing and looks fine doing it. Workers go in
-# batches, since losing some of them costs throughput and nothing else. Servers
+# queue is a fleet that claims nothing and looks fine doing it. Workers all go
+# at once, since losing some of them costs throughput and nothing else. Servers
 # go one at a time, each proved healthy before the next is touched, because
-# they answer live traffic.
+# they answer live traffic. BATCH=1 sends the servers all at once too, and
+# checks each one's health after rather than between.
 #
 # Each host's deploy disables and stops `scan-worker` and `scan` before it
 # starts postdoc: the two cannot share a machine, since each sizes itself
@@ -26,8 +27,8 @@
 #
 # Env:
 #   DAYS          how far back a check-in still counts        (default 7)
-#   BATCH         workers deployed concurrently, 0 for all    (default 0)
-#   SERVER_BATCH  servers one at a time (1) or all at once (0) (default 1)
+#   BATCH         1 deploys every server at once, as workers are;
+#                 0 deploys servers one at a time, health-gated (default 0)
 #   HOSTS         space-separated hosts, skipping discovery
 #   SKIP          space-separated hosts to leave alone
 #   PHASES        which of `hopper workers servers` to run    (default all)
@@ -51,7 +52,6 @@ set -eu
 
 DAYS="${DAYS:-7}"
 BATCH="${BATCH:-0}"
-SERVER_BATCH="${SERVER_BATCH:-1}"
 HOSTS="${HOSTS:-}"
 SKIP="${SKIP:-}"
 PHASES="${PHASES:-hopper workers servers}"
@@ -90,6 +90,8 @@ trap cleanup EXIT INT TERM
 # makes a parallel batch cost one touch of a hardware key rather than N.
 SSH_OPTS="-o ControlMaster=auto -o ControlPath=$ctl/%C -o ControlPersist=900 \
   -o ConnectTimeout=15 -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new"
+
+case "$BATCH" in 0|1) ;; *) die "BATCH is 1 (every host at once) or 0 (servers one at a time), not '$BATCH'" ;; esac
 
 # Reaches a remote shell's arithmetic, so it is digits or nothing.
 case "$MIN_FREE_GB" in ''|*[!0-9]*) die "MIN_FREE_GB must be a whole number of gigabytes, not '$MIN_FREE_GB'" ;; esac
@@ -488,6 +490,18 @@ await_health() {
     return 1
 }
 
+# Every host in $1 at once. Connections open one by one, since each may ask
+# for a touch of a hardware key; the deploys then share them and run together.
+deploy_together() {
+    log "Opening connections — touch your key when prompted"
+    for host in $1; do connect "$host" || true; done
+    log "Deploying $(echo "$1" | wc -w | tr -d ' ') hosts in parallel"
+    for host in $1; do
+        [ -f "$work/$host.status" ] || deploy_host "$host" &
+    done
+    wait
+}
+
 # --- Phase 0: hopper ---------------------------------------------------------
 
 case " $PHASES " in *" hopper "*)
@@ -509,21 +523,8 @@ esac
 
 case " $PHASES " in *" workers "*)
     if [ -n "$workers" ]; then
-        set -- $workers
-        while [ $# -gt 0 ]; do
-            batch=""
-            n=0
-            while [ $# -gt 0 ] && { [ "$BATCH" -eq 0 ] || [ "$n" -lt "$BATCH" ]; }; do
-                batch="$batch $1"; shift; n=$(( n + 1 ))
-            done
-            log "Opening connections — touch your key when prompted"
-            for host in $batch; do connect "$host" || true; done
-            log "Deploying $(echo "$batch" | wc -w | tr -d ' ') workers in parallel"
-            for host in $batch; do
-                [ -f "$work/$host.status" ] || deploy_host "$host" &
-            done
-            wait
-        done
+        log "Workers"
+        deploy_together "$workers"
     fi
     ;;
 esac
@@ -531,22 +532,33 @@ esac
 # --- Phase 2: servers --------------------------------------------------------
 
 case " $PHASES " in *" servers "*)
-    for host in $servers; do
-        log "Server $host"
-        connect "$host" || continue
-        deploy_host "$host"
-        [ "$(status_of "$host")" = "ok" ] || {
-            warn "$host: deploy failed; not gating, and not moving on"
-            break
-        }
-        if [ "$SERVER_BATCH" -eq 1 ]; then
+    if [ "$BATCH" -eq 1 ]; then
+        if [ -n "$servers" ]; then
+            log "Servers, all at once (BATCH=1)"
+            deploy_together "$servers"
+            # They restarted together, so checking one at a time costs about
+            # as long as the slowest of them.
+            for host in $servers; do
+                [ "$(status_of "$host")" = ok ] || continue
+                await_health "$host" || echo "$host UNHEALTHY" > "$work/$host.status"
+            done
+        fi
+    else
+        for host in $servers; do
+            log "Server $host"
+            connect "$host" || continue
+            deploy_host "$host"
+            [ "$(status_of "$host")" = "ok" ] || {
+                warn "$host: deploy failed; not gating, and not moving on"
+                break
+            }
             await_health "$host" || {
                 echo "$host UNHEALTHY" > "$work/$host.status"
                 warn "stopping: $host did not come back healthy, and the next one is not worth risking"
                 break
             }
-        fi
-    done
+        done
+    fi
     ;;
 esac
 

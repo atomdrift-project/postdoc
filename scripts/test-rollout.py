@@ -255,6 +255,19 @@ class RolloutTests(unittest.TestCase):
         self.assertIn("not a plain token name", result.stderr)
         self.assertEqual(calls, {})
 
+    def test_batch_deploys_servers_together_and_still_checks_their_health(self):
+        result, calls = self.exercise(phases="workers servers", BATCH="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Servers, all at once", result.stdout)
+        self.assertEqual(calls["server"][0]["args"], ["deploy-server", "PULL=0"])
+        self.assertIn("server: healthy", result.stdout)
+
+    def test_batch_is_zero_or_one_because_it_used_to_be_a_count(self):
+        result, calls = self.exercise(BATCH="3")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("BATCH is 1", result.stderr)
+        self.assertEqual(calls, {})
+
     def test_empty_tokens_pushes_nothing(self):
         result, calls = self.exercise(hosts="worker", phases="workers", tokens={"rules": "r\n"}, TOKENS="")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
