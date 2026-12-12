@@ -362,8 +362,8 @@ if ($LASTEXITCODE -ne 0) { Die "NSSM operation failed for $ServiceName" }
 if ($LASTEXITCODE -ne 0) { Die "NSSM operation failed for $ServiceName" }
 & $nssm set $ServiceName AppThrottle 10000 | Out-Null
 if ($LASTEXITCODE -ne 0) { Die "NSSM operation failed for $ServiceName" }
-# 30s to drain in-flight analyses, matching TimeoutStopSec elsewhere.
-& $nssm set $ServiceName AppStopMethodConsole 30000 | Out-Null
+# 90s to drain in-flight analyses, matching TimeoutStopSec in deploy.sh.
+& $nssm set $ServiceName AppStopMethodConsole 90000 | Out-Null
 if ($LASTEXITCODE -ne 0) { Die "NSSM operation failed for $ServiceName" }
 
 & $nssm set $ServiceName AppStdout (Join-Path $LogDir "$Mode.out.log") | Out-Null

@@ -216,7 +216,11 @@ WorkingDirectory=${UNIT_WORKDIR}
 ExecStart=${UNIT_BIN} ${EXEC_ARGS}
 Restart=always
 RestartSec=10s
-TimeoutStopSec=30s
+# serve's shutdown takes up to 75s: 30s for open requests to finish, 15s for
+# cancelled analyses to wind down, and 30s for analyses no client waits on
+# (DRAIN_TIMEOUT and CANCEL_GRACE in src/server/mod.rs). A shorter stop
+# timeout SIGKILLs it mid-drain on every redeploy.
+TimeoutStopSec=90s
 
 ${UNIT_ENV}
 
