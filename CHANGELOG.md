@@ -2,6 +2,12 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixes
+
+- Servers renew rules and models every 10 minutes, as workers do, and their idle workers follow; both ran deploy-time rules until restarted.
+
 ## 0.9.10 (2026-12-09)
 
 ### Security

@@ -38,6 +38,7 @@ mod v1;
 
 pub(crate) use acl::{Cidr, TokenDigest, parse_cidr_list};
 
+use crate::renewal::{Renewal, Renewer};
 use scan::analysis::{ActiveRequest, ModelResources, RequestPhase};
 
 use axum::Router;
@@ -121,6 +122,9 @@ pub(crate) struct ServerConfig {
     /// Third-party scanners run on every analyzed artifact, and handed to the
     /// companion idle worker.
     pub(crate) scanners: Arc<postdoc::scanners::Scanners>,
+    /// How the rules are kept current while serving. The server is the one
+    /// process on its host that fetches them; its idle worker follows.
+    pub(crate) renewal: Renewal,
 }
 
 #[cfg(test)]
@@ -148,6 +152,7 @@ impl Default for ServerConfig {
             zip_passwords: scan::ArchivePasswords::default(),
             slot_lanes: None,
             scanners: Arc::default(),
+            renewal: Renewal::pinned(),
         }
     }
 }
@@ -167,6 +172,21 @@ impl ServerConfig {
             anyhow::bail!("workers must be >= 1");
         }
         Ok(())
+    }
+
+    /// The rules and model settings every analysis runs with, as a renewal
+    /// reloads them.
+    fn rules(&self) -> crate::worker::Rules {
+        crate::worker::Rules {
+            model_dir: self.model_dir.clone(),
+            level: self.level,
+            thresholds: self.thresholds,
+            slow_rule_ms: self.slow_rule_ms,
+            interpret: self.interpret.clone(),
+            fetch: self.fetch,
+            zip_passwords: self.zip_passwords.clone(),
+            renewal: self.renewal.clone(),
+        }
     }
 
     /// The primary hopper's address list, or `None` when none is set or it is
@@ -303,6 +323,7 @@ impl Startup {
                     })
             }),
             scanners: Arc::new(scanners),
+            renewal: rules.renewal,
         };
         config.validate()?;
         Ok(config)
@@ -1018,13 +1039,13 @@ impl AppState {
 
     /// Serve `resources` from now on. Returns whether a bundle was already
     /// being served.
-    fn install(&self, resources: ModelResources) -> bool {
+    fn install(&self, resources: Arc<ModelResources>) -> bool {
         let mut readiness = self
             .readiness
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let was_ready = matches!(*readiness, Readiness::Ready(_));
-        *readiness = Readiness::Ready(Arc::new(resources));
+        *readiness = Readiness::Ready(resources);
         was_ready
     }
 
@@ -1471,7 +1492,7 @@ async fn load_resources(state: Arc<AppState>) {
             let spec_version = model.spec().version();
             let features = model.spec().total_features();
             let shap_loaded = shap.is_some();
-            state.install(state.bundle(model, shap));
+            state.install(Arc::new(state.bundle(model, shap)));
             tracing::info!(
                 total_ms = init_start.elapsed().as_millis(),
                 spec_version,
@@ -1479,6 +1500,12 @@ async fn load_resources(state: Arc<AppState>) {
                 shap_loaded,
                 "server ready",
             );
+            // Only once ready, so a renewal can never be overwritten by the
+            // startup load it raced. Not one of `tasks`: shutdown stops it
+            // rather than waiting for it.
+            if let Some(renewer) = Renewer::new(Arc::new(state.config.rules())) {
+                tokio::spawn(renew(renewer, Arc::clone(&state)));
+            }
         }
         (Ok(Err(e)), _, _) => state.fail_startup(format!("failed to load model: {e:#}")),
         (Err(e), _, _) => state.fail_startup(format!("model load task panicked: {e}")),
@@ -1487,6 +1514,31 @@ async fn load_resources(state: Arc<AppState>) {
         (_, _, Ok(Err(e))) => state.fail_startup(format!("traits unavailable: {e}")),
         (_, _, Err(e)) => state.fail_startup(format!("yara warmup task panicked: {e}")),
     }
+}
+
+/// Keep the server's rules current until shutdown. A request holds the model
+/// bundle it started with; a swap serves the next one.
+async fn renew(renewer: Renewer, state: Arc<AppState>) {
+    let shutdown = state.shutdown.subscribe();
+    renewer
+        .run(
+            |every| {
+                let mut shutdown = shutdown.clone();
+                async move {
+                    if *shutdown.borrow_and_update() {
+                        return true;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(every) => *shutdown.borrow(),
+                        _ = shutdown.changed() => true,
+                    }
+                }
+            },
+            |fresh| {
+                state.install(fresh);
+            },
+        )
+        .await;
 }
 
 /// SHAP importances; `None` when the bundle ships none. A file that is

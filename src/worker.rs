@@ -34,6 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, 
 use tokio::task::JoinSet;
 
 use crate::admission::MemoryAdmission;
+use crate::renewal::{Mode, Renewal, Renewer};
 use postdoc::scanners::Input;
 use scan::analysis::{ModelResources, classify_bytes, classify_file};
 use scan::cli::Refresh;
@@ -94,9 +95,6 @@ type Sha256IdentityBuildHasher = BuildHasherDefault<Sha256IdentityHasher>;
 /// Process-unique analysis id. Global rather than per-worker because the
 /// in-flight census and the crash dump it keys are process-global too.
 static NEXT_ANALYSIS_ID: AtomicU64 = AtomicU64::new(1);
-
-/// How often a running worker pulls rule and model updates.
-const RESOURCE_RENEWAL_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Cadence for the dedicated `/v1/work/heartbeat` check-in. Fixed and independent of
 /// the work-claim poll so a busy worker — prefetch buffer full, never polling
@@ -847,7 +845,6 @@ impl Startup {
         // answering should fail the start at once.
         let scanners =
             postdoc::scanners::Scanners::start(self.scanners).context("third-party scanners")?;
-        let renew_rules = self.rules.refresh != Refresh::Skip;
         let rules = self.rules.resolve()?;
         rules
             .validate()
@@ -864,7 +861,6 @@ impl Startup {
             // is stopped.
             max_jobs: None,
             exit_if_empty: false,
-            renew_rules,
             nice: self.nice,
             rules,
             scanners: Arc::new(scanners),
@@ -893,6 +889,11 @@ pub(crate) struct RulesStartup {
     /// The startup refresh (`-u` / `--no-update`). [`Refresh::Skip`] also
     /// pins the rules for the whole run.
     pub(crate) refresh: Refresh,
+    /// Another process on this host keeps the rules current (`worker
+    /// --follow-rules`, which a server passes its idle worker): no fetching,
+    /// at startup or after, and a reload whenever that process installs new
+    /// rules. Wins over `refresh`.
+    pub(crate) follow: bool,
     /// Per-rule time budget before cleave logs a slow rule.
     pub(crate) slow_rule_ms: u64,
     /// The LLM second opinion, when one is configured.
@@ -915,8 +916,19 @@ impl RulesStartup {
         // The refresh lives here rather than at the call site so every daemon
         // installs its rules before resolving them: a daemon that skipped it
         // would come up, report healthy, and fail every analysis.
-        scan::refresh_rules_at_startup(self.refresh)?;
+        let mode = match (self.follow, self.refresh) {
+            (true, _) => Mode::Follow,
+            (false, Refresh::Skip) => Mode::Pinned,
+            (false, Refresh::IfStale | Refresh::Force) => Mode::Fetch,
+        };
+        scan::refresh_rules_at_startup(if self.follow {
+            Refresh::Skip
+        } else {
+            self.refresh
+        })?;
         let model_dir = scan::cli::resolve_model_dir(self.model_dir)?;
+        // Before anything reads the rules or the bundle; see [`Renewal`].
+        let renewal = Renewal::new(mode, &model_dir);
         let selected = scan::cli::selected_fpr(self.level, self.preset, &model_dir);
         let level = scan::cli::operating_level(selected, self.thresholds.is_some(), &model_dir);
         Ok(Rules {
@@ -927,6 +939,7 @@ impl RulesStartup {
             interpret: self.interpret,
             fetch: self.fetch,
             zip_passwords: self.zip_passwords,
+            renewal,
         })
     }
 }
@@ -950,12 +963,14 @@ pub(crate) struct Rules {
     pub(crate) fetch: scan::fetch::FetchPolicy,
     /// Additional passwords to try for encrypted archives.
     pub(crate) zip_passwords: scan::ArchivePasswords,
+    /// How the rules are kept current while the process runs.
+    pub(crate) renewal: Renewal,
 }
 
 impl Rules {
     /// Run the trait-validation gate: the fixed benign corpus through these
     /// rules, offline.
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let config = scan::ScanConfig::new(
             &self.model_dir,
             scan::OutputFormat::Terminal,
@@ -968,7 +983,7 @@ impl Rules {
     }
 
     /// Load the model bundle these rules name.
-    fn load(&self) -> Result<Arc<ModelResources>> {
+    pub(crate) fn load(&self) -> Result<Arc<ModelResources>> {
         let model =
             Model::load(&self.model_dir, self.thresholds, self.level).context("loading model")?;
         let shap = ShapImportance::load(&self.model_dir).context("loading SHAP data")?;
@@ -1009,10 +1024,6 @@ pub(crate) struct WorkerConfig {
     /// Unlike `max_jobs`, this does not depend on knowing the job count and
     /// cannot wedge the dispatch loop on a blocked claim.
     pub(crate) exit_if_empty: bool,
-    /// Pull rule and model updates while running. Off under `--no-update`,
-    /// which pins the on-disk rules for the whole run: a benchmark whose trait
-    /// set swaps mid-run compares two rule sets, not two builds.
-    pub(crate) renew_rules: bool,
     /// Nice value applied to the process at startup (0 = leave unchanged).
     pub(crate) nice: i32,
     /// The rules and model every job analyzes with.
@@ -1359,96 +1370,6 @@ fn redact_secrets(args: impl IntoIterator<Item = String>) -> Vec<String> {
         }
     }
     redacted
-}
-
-/// Pull upstream rules and, **only if something actually changed**, re-validate
-/// and reload the model bundle. Returns `Ok(None)` when both repos are already
-/// up to date — a silent no-op so the periodic renewal doesn't flood the log
-/// with a full validation pass every interval.
-fn renew_resources_once(rules: &Rules) -> Result<Option<Arc<ModelResources>>> {
-    // model_update validates the freshly extracted bundle (Model::load) before
-    // swapping it in, so a broken bundle never lands on disk — there's no
-    // last-known-good state to roll back to. A combined-validation failure below
-    // propagates; the worker keeps serving its current in-memory resources until
-    // the next successful renewal or a restart.
-    let models_changed = match scan::models_repo::install_target()
-        .and_then(|dir| scan::model_update::update(&dir, false, false))
-    {
-        Ok(changed) => changed,
-        Err(error) => {
-            tracing::warn!(error = %error, "model renewal failed; treating models as unchanged");
-            false
-        }
-    };
-    let traits_changed = match scan::traits_repo::update(false, true) {
-        Ok(changed) => changed,
-        // A refused feed is not an outage to ride out quietly: the fleet goes
-        // on serving the rules it has, and says so at error level on every
-        // renewal until someone fixes the subscription.
-        Err(error) if scan::traits_repo::feed_refusal(&error).is_some() => {
-            tracing::error!(
-                feed = cleave::feed::current().slug(),
-                reason = scan::traits_repo::feed_refusal(&error).unwrap_or_default(),
-                "rule feed refused at renewal; serving the installed rules"
-            );
-            false
-        }
-        Err(error) => {
-            tracing::warn!(error = %error, "traits renewal fetch failed; treating traits as unchanged");
-            false
-        }
-    };
-
-    if !models_changed && !traits_changed {
-        return Ok(None);
-    }
-
-    tracing::info!(
-        models_changed,
-        traits_changed,
-        "rules changed; revalidating bundle"
-    );
-
-    rules.validate()?;
-    let resources = rules.load()?;
-
-    let (traits, composites) = cleave::reload_capability_mapper()
-        .map_err(|error| anyhow::anyhow!("reload cleave capability mapper: {error}"))?;
-    tracing::info!(traits, composites, "cleave capability mapper renewed");
-
-    Ok(Some(resources))
-}
-
-/// Every [`RESOURCE_RENEWAL_INTERVAL`], pull rule and model updates and swap
-/// in what changed. A failure keeps the last-known-good resources.
-async fn renew_resources(handle: ResourceHandle, rules: Arc<Rules>, stop: Stop) {
-    while !stop.sleep(RESOURCE_RENEWAL_INTERVAL).await {
-        tracing::debug!(
-            interval_secs = RESOURCE_RENEWAL_INTERVAL.as_secs(),
-            "worker resource renewal check starting",
-        );
-        let rules = Arc::clone(&rules);
-        let new_resources = match tokio::task::spawn_blocking(move || renew_resources_once(&rules))
-            .await
-        {
-            Ok(Ok(Some(resources))) => resources,
-            // Nothing changed upstream — silent no-op.
-            Ok(Ok(None)) => continue,
-            Ok(Err(error)) => {
-                tracing::error!(error = %error, "worker resource renewal failed; keeping last-known-good resources");
-                continue;
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "worker resource renewal task panicked; keeping last-known-good resources");
-                continue;
-            }
-        };
-        let spec_version = new_resources.model.spec().version();
-        let features = new_resources.model.spec().total_features();
-        // A poisoned lock still holds a whole `Arc`; replacing it is safe.
-        *handle.write().unwrap_or_else(PoisonError::into_inner) = new_resources;
-        tracing::info!(spec_version, features, "worker resources renewed");
-    }
 }
 
 // Phase 2 (WORKER_POOL_PLAN.md): litmus no longer manages rayon. There is no
@@ -2661,18 +2582,23 @@ pub(crate) async fn run(config: WorkerConfig) -> Result<Exit> {
 
     warm_cleave();
     let resources: ResourceHandle = Arc::new(RwLock::new(config.rules.load()?));
-    let rules = Arc::new(config.rules);
 
     let mut background = JoinSet::new();
     background.spawn(stop_on_signal(shared.stop.clone()));
-    if config.renew_rules {
-        background.spawn(renew_resources(
-            Arc::clone(&resources),
-            rules,
-            shared.stop.clone(),
-        ));
-    } else {
-        tracing::info!("--no-update: in-run model/traits renewal disabled");
+    // Pinned under `--no-update`: a benchmark whose rules swap mid-run
+    // compares two rule sets, not two builds.
+    if let Some(renewer) = Renewer::new(Arc::new(config.rules)) {
+        let (handle, stop) = (Arc::clone(&resources), shared.stop.clone());
+        background.spawn(async move {
+            renewer
+                .run(
+                    |every| stop.sleep(every),
+                    // A poisoned lock still holds a whole `Arc`; replacing it
+                    // is safe.
+                    |fresh| *handle.write().unwrap_or_else(PoisonError::into_inner) = fresh,
+                )
+                .await;
+        });
     }
     if let Some(root) = config.data_dir {
         spawn_index_build(Arc::clone(&shared), root)?;
@@ -6128,7 +6054,6 @@ mod tests {
             data_dir: None,
             max_jobs: None,
             exit_if_empty: false,
-            renew_rules: false,
             nice: 0,
             rules: Rules {
                 model_dir: PathBuf::new(),
@@ -6138,6 +6063,7 @@ mod tests {
                 interpret: None,
                 fetch: scan::fetch::FetchPolicy::default(),
                 zip_passwords: scan::ArchivePasswords::default(),
+                renewal: Renewal::pinned(),
             },
             scanners: Arc::default(),
             tuning: WorkerTuning::default(),

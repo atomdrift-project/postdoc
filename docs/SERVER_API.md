@@ -95,9 +95,14 @@ dependency follow-up.
 The listener binds before the model is loaded. While loading, an analysis
 gets 503 with code `starting`. Poll `/_/health` until it answers `ok`.
 
-Models and traits are refreshed once at startup — that is what a restart is
-for, and it is also what installs traits on a fresh host. `-u` forces the refresh even when the local copy looks
-current; `--no-update` (before the subcommand) skips it. A traits refresh that
+Models and traits are refreshed at startup, which is also what installs traits
+on a fresh host, and again every 10 minutes while serving: a new ruleset or
+model bundle is validated and swapped in without a restart, and a request keeps
+the bundle it started with. A renewal that fails keeps the rules in use. The
+server is the only process on its host that fetches; its idle worker reloads
+within a minute of each install. `-u` forces the refresh even when the local copy looks
+current; `--no-update` (before the subcommand) skips it and pins the installed
+rules for the run. A traits refresh that
 fails, for any reason, stops the start: the process exits with the reason, so a
 rollout sees the host fail and its supervisor keeps retrying, rather than
 serving rules nobody deployed. A host meant to run on the rules it already has
@@ -200,8 +205,8 @@ differences.
 `POST /analyze`, `POST /analyze-purl`, `POST /analyze-path`, `GET /lookup`,
 `POST /_/reload`, `POST /_/update`, `GET /_/info`, `GET /_/memory`,
 `GET /_/requests`, `GET /_/threads` and `GET /_/metrik` were removed: no caller
-used them. Rules/model updates happen by server restart (deploy/rollout), not
-by API call. Metrics are pushed over OTLP (below), not scraped.
+used them. Rules/model updates happen on their own (above), not by API
+call. Metrics are pushed over OTLP (below), not scraped.
 
 ### `GET /v1/lookup`
 

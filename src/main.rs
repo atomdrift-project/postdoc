@@ -101,6 +101,7 @@ mod admission;
 mod allocator;
 mod inflight;
 mod memory;
+mod renewal;
 mod server;
 #[allow(unsafe_code)]
 mod suspend;
@@ -242,6 +243,12 @@ enum Command {
         /// Nice value for the analysis threads.
         #[arg(long, default_value = "18", allow_hyphen_values = true)]
         nice: i32,
+
+        /// Another process on this host keeps the rules current: never fetch
+        /// them, and reload whenever it installs new ones. A server passes
+        /// this to its idle worker, which shares the server's rules tree.
+        #[arg(long, hide = true)]
+        follow_rules: bool,
     },
 
     /// Serve the HTTP analysis API.
@@ -548,6 +555,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             data_dir,
             nice,
+            follow_rules,
         } => {
             // Every default is settled by scan's own resolver, so a postdoc
             // worker and an atomscan worker start on identical footing — the
@@ -570,6 +578,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     preset: cli.global.preset,
                     thresholds: None,
                     refresh: cli.global.refresh(),
+                    follow: follow_rules,
                     slow_rule_ms: scan::cli::DEFAULT_SLOW_RULE_MS,
                     interpret: cli.global.interpret_config()?,
                     // A worker populates the shared corpus rather than
@@ -629,6 +638,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     preset: cli.global.preset,
                     thresholds: None,
                     refresh: cli.global.refresh(),
+                    follow: false,
                     slow_rule_ms: scan::cli::DEFAULT_SLOW_RULE_MS,
                     interpret: cli.global.interpret_config()?,
                     fetch: service_fetch_policy(&cli.global, scan::fetch::DEFAULT_MAX_DEP_AGE_DAYS),

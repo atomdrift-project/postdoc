@@ -186,10 +186,13 @@ fn worker_command(
     cmd.arg("--feed")
         .arg(if own_tree { feed.slug() } else { "auto" });
     cmd
-        // The server owns updating. Two processes refreshing the same traits
-        // checkout and models directory would race each other over a git tree,
-        // and the worker's copy is the server's copy. The embedded worker set
-        // this too, for the same reason.
+        // The server owns updating: it is the one process on this host that
+        // fetches rules and models, and the worker's copy is the server's
+        // copy. The worker follows instead, reloading whenever the server
+        // installs new rules. `--no-update` as well, so nothing in the child
+        // fetches either, not even scan's quiet repair of rules that fail to
+        // load.
+        .arg("--follow-rules")
         .arg("--no-update")
         // Its own cache root. cleave's analysis cache is SQLite in WAL mode
         // with a single writer and a five-second busy timeout, and its store
@@ -534,6 +537,7 @@ mod tests {
                 "19",
                 "--feed",
                 "oss",
+                "--follow-rules",
                 "--no-update"
             ],
             "the child must honor the configured idle slots and background priority",
