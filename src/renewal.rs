@@ -61,6 +61,7 @@ pub(crate) struct Renewal {
 
 impl Renewal {
     /// Rules loaded at startup and kept for the whole run.
+    #[cfg(test)]
     pub(crate) fn pinned() -> Self {
         Self {
             mode: Mode::Pinned,
