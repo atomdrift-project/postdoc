@@ -70,6 +70,18 @@ log() { printf '==> %s\n' "$*"; }
 command -v systemctl >/dev/null 2>&1 || die "systemd not found"
 [ -x "$BUILD_BIN" ] || die "$BUILD_BIN is missing or not executable"
 
+# A drop-in that resets ExecStart= or sets a memory limit outranks the unit
+# written below, so the deploy would report success while the service kept the
+# drop-in's arguments: uruk-hai ran without its deployed feed and replica that
+# way. Per-host settings belong in the manifest this deploy saves; name them
+# once (MEMORY_MAX=192G MAX_RSS_GB=160 make deploy-server) and rollouts keep them.
+for dropin in "$UNIT_FILE.d"/*.conf; do
+    [ -f "$dropin" ] || continue
+    if grep -Eq '^[[:space:]]*(ExecStart|MemoryMax|MemoryLow)[[:space:]]*=' "$dropin"; then
+        die "$dropin overrides ExecStart or a memory limit, which this deploy sets; pass them as MEMORY_MAX=, MEMORY_LOW=, MAX_RSS_GB= etc. and remove those lines from it"
+    fi
+done
+
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
     if command -v doas >/dev/null 2>&1; then
@@ -221,6 +233,9 @@ RestartSec=10s
 # (DRAIN_TIMEOUT and CANCEL_GRACE in src/server/mod.rs). A shorter stop
 # timeout SIGKILLs it mid-drain on every redeploy.
 TimeoutStopSec=90s
+# Fedora's 10-timeout-abort.conf turns that SIGKILL into SIGABRT, and a core
+# dump of a process this size fills the disk.
+TimeoutStopFailureMode=kill
 
 ${UNIT_ENV}
 

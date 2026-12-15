@@ -416,6 +416,27 @@ class DeployTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(any(command in ("install", "useradd", "service", "systemctl") for command, _ in host.state()["calls"]))
 
+    def test_dropin_overriding_the_command_or_memory_fails_before_any_service_changes(self):
+        for line in ("ExecStart=\nExecStart=/bin/postdoc serve", "MemoryMax=192G", "  MemoryLow = 64G"):
+            with self.subTest(line=line):
+                host = self.host()
+                dropins = host.units / "postdoc.service.d"
+                dropins.mkdir()
+                (dropins / "capacity.conf").write_text("[Service]\n" + line + "\n")
+                result = host.run()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("capacity.conf", result.stderr)
+                self.assertFalse(changes_service(host.state()["calls"]))
+
+    def test_additive_dropin_is_left_alone_and_stop_failure_never_dumps_core(self):
+        host = self.host()
+        dropins = host.units / "postdoc.service.d"
+        dropins.mkdir()
+        (dropins / "limits.conf").write_text("[Service]\nLimitCORE=0\n")
+        result = host.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TimeoutStopFailureMode=kill\n", (host.units / "postdoc.service").read_text())
+
     def test_installed_credentials_survive_missing_sources(self):
         host = self.host()
         self.assertEqual(host.run().returncode, 0)
