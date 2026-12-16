@@ -2,11 +2,35 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.0.0 (2026-12-16)
+
+### Features
+
+- Analyze every file in a versioned PURL release and report per-file decisions in `files`, worst verdict on top.
+- File false-positive appeals through `POST /v1/appeal`, forwarding straight to hopper's primary without consuming an analysis slot.
+- Select API verdicts with `level=0..9` relative to each artifact's cutoff; exact budgets move to fpr, capped at 32767.
+- Breaking: replace the CLI level flag with `--fpr` and preset selection, matching scan's re-leveled policy.
+- Bump decisions to schema 4 with `ingested_at`, showing when hopper or this server first received the bytes.
+- Export OTLP counters for appeal outcomes and dependencies spared by the corpus before fetch or analysis.
+- Breaking: rollout deploys workers together and drops `SERVER_BATCH`; set BATCH=1 to deploy all servers at once.
+- Refuse to start servers or workers when the fetch cache cannot hold downloads, instead of failing every PURL quietly.
 
 ### Fixes
 
-- Servers renew rules and models every 10 minutes, as workers do, and their idle workers follow; both ran deploy-time rules until restarted.
+- Servers renew rules and models every 10 minutes and idle workers follow; both previously ran deploy-time rules until restarted.
+- Stop following URLs inside samples already fetched from a URL, breaking infinite loops on self-referencing error pages.
+- Identify dependency-sync uploads as `postdoc` rather than atomdrift-scan, so hopper records which service actually sent them.
+- Raise service stop timeouts to 90 seconds and set `TimeoutStopFailureMode=kill`, preventing mid-drain kills and disk-filling Fedora core dumps.
+- Refuse Linux deploys when a systemd drop-in overrides `ExecStart` or memory limits, which silently ignored deployed flags.
+- Record defaulted `LLM`, model, and scanner settings in deploy manifests only when named, so rollouts follow new defaults.
+- Own the shared Linux state parent as `root`, letting fletch trust the fetch cache on upgraded scan hosts.
+- Narrow the suspicious band from 100x to 32x the cutoff, cutting noisy low-confidence warnings.
+
+### Optimizations
+
+- Download the next release file while judging the current one, hiding network latency behind analysis without buffering everything.
+- Skip release files already answered by the local index, filters, or hopper unless `refresh=1` asks to rejudge them.
+- Raise the daemon fetch cache ceiling to 80 GiB, stopping large artifacts from thrashing re-analyzed releases and imports.
 
 ## 0.9.10 (2026-12-09)
 

@@ -193,6 +193,9 @@ impl DaemonArgs {
 // other machines, so it can honor neither: they are hidden, and refused.
 #[command(mut_arg("local", |arg| arg.hide(true)))]
 #[command(mut_arg("offline", |arg| arg.hide(true)))]
+// Scan's `--format` chooses interactive output (and its help describes
+// `--local` / Uplink behavior); postdoc serves JSON and never reads it.
+#[command(mut_arg("format", |arg| arg.hide(true)))]
 // The fleet analyzes with the zero-day feed. See `feed_choice`.
 #[command(mut_arg("feed", |arg| arg.default_value("zero-day")))]
 struct Cli {
