@@ -18,7 +18,7 @@ The defaults are deliberate. Override them only when you have a reason.
 | `--bind`         | `127.0.0.1:49999`  | Listen address.                                            |
 | `--workers`      | three per physical core | Hard cap on concurrent analyses. Excess requests get 429. |
 | `--max-size-mb`  | `1024`             | Per-request upload limit.                                  |
-| `--max-rss-gb`   | `0` (auto)         | RSS ceiling. `0` reads the cgroup signal. `-1` disables.   |
+| `--max-rss-gb`   | `0` (auto)         | RSS ceiling. `0` resolves 85 % of RAM, or of the cgroup limit when lower. `-1` disables. |
 | `--allow-cidr`   | none               | Extra CIDR networks allowed beyond loopback.               |
 | `--token-file`   | none               | File holding the required bearer token. See below.         |
 | `--analysis-timeout` | `0` (off)      | Per-request analysis budget in seconds.                    |
@@ -168,8 +168,9 @@ this API; forager talks only to hopper.
 `make deploy-server` installs a long-lived `postdoc serve`. For current
 platform commands and deployment options, see [DEPLOY.md](DEPLOY.md).
 
-Linux installs the `postdoc` systemd service, FreeBSD installs the `postdoc`
-rc.d service, and Windows installs the `postdoc` NSSM service. The API token
+Linux installs the `postdoc` systemd service, FreeBSD the `postdoc` rc.d
+service, macOS the `dev.atomdrift.postdoc` LaunchDaemon, and Windows the
+`postdoc` NSSM service. The API token
 comes from `~/.tok/scan` by default (`SCAN_TOKEN_FILE` overrides the source),
 is installed as `<state>/.tok/scan`, and is passed as `--token-file`. This
 preserves the credential Beamline already sends in `SCAN_TOKEN` throughout the
@@ -327,7 +328,7 @@ which is what to use after an engine upgrade.
 
 `full=1` answers with the full result instead of the decision: the version 8
 body postdoc uploads to hopper, without the worker name, and with the
-ClamAV and malcontent opinions under `scanners` when the server runs them
+ClamAV, malcontent and GuardDog opinions under `scanners` when the server runs them
 (see [JSON.md](JSON.md)), as `application/x-ndjson`. Only an analysis
 produces one, and the server keeps none, so `full=1` skips every answer from
 a stored verdict: it always runs an analysis and takes a slot. The analysis
@@ -745,8 +746,9 @@ The server is built for trusted networks. The defaults reflect that.
 - **Body size is capped** by `--max-size-mb` and enforced during
   streaming, not after.
 - **RSS is capped.** New requests get 503 once the process exceeds
-  the limit. The auto value reads the cgroup signal; the fallback is
-  16 GiB; `-1` disables the check (use only behind `MemoryMax=` or
+  the limit. The auto value is 85 % of RAM, or of the cgroup limit when
+  lower, and assumes 16 GiB of RAM when neither can be read; `-1` disables
+  the check (use only behind `MemoryMax=` or
   equivalent).
 - **Concurrency is a hard semaphore.** When `--workers` slots are
   full, new requests get 429 immediately. There is no queue.

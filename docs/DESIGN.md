@@ -58,8 +58,8 @@ five-level scale onto scan's three bands; postdoc reads that mapping
 
 Third-party scanners are not jurors. Both `worker` and `serve` (and the
 server's companion idle worker, which is handed the scanners the server
-found) run ClamAV, malcontent and GuardDog on the same bytes after scan, by
-default, and record each opinion with `UploadDoc::set_scanner` under
+found) can run ClamAV, malcontent and GuardDog on the same bytes after scan
+(none by default), and record each opinion with `UploadDoc::set_scanner` under
 `scanners` ([JSON.md](JSON.md#other-scanners)). Each is checked at startup,
 and postdoc refuses to start without one it was asked for: results that
 silently lacked a scanner would read, in hopper, as that scanner having had

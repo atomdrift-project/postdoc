@@ -59,8 +59,8 @@ Members are never touched: their lines are scan's.
 
 ## Other scanners
 
-`postdoc worker` and `postdoc serve` run ClamAV (through clamd), malcontent
-and GuardDog on every artifact they analyze, by default, and send what each
+`postdoc worker` and `postdoc serve` can run ClamAV (through clamd),
+malcontent and GuardDog on every artifact they analyze, and send what each
 said on the artifact's line under `scanners`, keyed by name (scan's
 `JSON_PLAN.md`, "Other scanners"). A scanner never moves the verdict, and
 hopper keeps each one's finding as its own verdict row.
@@ -72,8 +72,8 @@ which proves the sandbox it insists on works. postdoc refuses to start
 without a scanner it was asked for, and says which and why. `--scanners`
 (`POSTDOC_SCANNERS`) picks which run — `none` by default, or any of
 `clamav,malcontent,guarddog` — and `--clamav`, `--malcontent` and `--guarddog` name
-where one is when discovery will not find it. `make scanners`, and every
-deploy, install them.
+where one is when discovery will not find it. `make scanners`, and a deploy
+with `SCANNERS=` naming some, install them.
 
 ```json
 "scanners":{

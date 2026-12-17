@@ -26,7 +26,7 @@ start: `make scanners` installs them.
 | `--url`          | (required)       | Hopper base URL.                                                         |
 | `--name`         | hostname         | Worker identity reported to hopper.                                      |
 | `--workers` (`-j`) | auto           | Concurrent analysis slots.                                               |
-| `--max-rss-gb`   | `0` (auto)       | RSS ceiling. Auto = 85 % of total system RAM. `-1` disables.             |
+| `--max-rss-gb`   | `0` (auto)       | RSS ceiling. Auto = 85 % of RAM, or of the cgroup limit when lower. `-1` disables. |
 | `--data-dir`     | none             | Local file root. When set, the worker reads files locally instead of fetching them; SHA-256 is verified before use. |
 | `--nice`         | `18`             | `nice(2)` value applied at startup. `0` leaves priority unchanged.       |
 | `--no-update`    | off              | Skip the startup rules refresh and pin the on-disk rules for the run. Without it, a traits refresh that fails stops the worker from starting, and rules and models are renewed every 10 minutes. |
@@ -59,7 +59,7 @@ be rejected with 401.
 The supported deploy scripts install the token as `<state>/.tok/hopper` with
 mode 0600 on Unix. `HOPPER_TOKEN_FILE=/path/to/token` selects another source;
 `TOKEN_FILE` remains a legacy alias on Unix. See [DEPLOY.md](DEPLOY.md) for
-the Linux, FreeBSD, and Windows deploy commands. Fleet rollout is handled by
+the Linux, FreeBSD, macOS and Windows deploy commands. Fleet rollout is handled by
 `make rollout`; each host needs its own token source file.
 
 Rotation is an edit plus a worker restart — the token is read once per
@@ -96,7 +96,8 @@ The worker is designed to share a host with other work.
   the nice value, never lower it; pass `0` when profiling.
 - **RSS ceiling.** When current RSS exceeds the limit, the worker
   *pauses claims* — it does not abort jobs in flight. It will resume
-  once memory drops. Auto-resolves to 85 % of total system RAM. Set
+  once memory drops. Auto-resolves to 85 % of system RAM, or of the
+  cgroup limit when that is lower. Set
   `-1` only behind an external supervisor (`MemoryMax=`, jail
   `memoryuse`, cgroup, etc.) that already enforces a hard cap.
 - **Concurrency.** `--workers` is the hard limit on simultaneous
@@ -113,8 +114,8 @@ The worker is designed to share a host with other work.
   trait/model directories that already exist; it does not re-clone if
   the working tree is current.
 - **Service deploys.** `make deploy-worker URL=...` installs and supervises the
-  Postdoc worker on Linux, FreeBSD, or Windows. `make rollout` redeploys the
-  fleet in batches.
+  Postdoc worker on Linux, FreeBSD, macOS or Windows. `make rollout`
+  redeploys the fleet.
 
 ## Security
 

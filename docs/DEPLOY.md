@@ -105,11 +105,12 @@ package managers. These tests do not install software or change host services.
 
 ## Third-party scanners
 
-postdoc runs ClamAV, malcontent and GuardDog on every artifact by default,
-and refuses to start without one it was asked for. Linux, FreeBSD and macOS deploys
-install and start them after creating the service user, before the service
-starts (`scripts/deploy-scanners.sh`); `make scanners` does the same on its
-own, on macOS too. A scanner that already answers is left alone.
+postdoc can run ClamAV, malcontent and GuardDog on every artifact, and
+refuses to start without one it was asked for. None runs by default. A
+Linux, FreeBSD or macOS deploy with `SCANNERS=` naming some installs and
+starts them after creating the service user, before the service starts
+(`scripts/deploy-scanners.sh`); `make scanners` installs all three on its
+own. A scanner that already answers is left alone.
 
 | Scanner | Linux | FreeBSD | macOS |
 | --- | --- | --- | --- |
@@ -273,7 +274,7 @@ refused at a later renewal is logged at error level while the installed rules
 go on serving. `postdoc login` signs an operator's own account in. postdoc
 never asks Uplink for a verdict, and refuses scan's `--local` and `--offline`.
 
-## The three platforms are treated alike
+## The platforms are treated alike
 
 Same flags, same defaults, same behaviour. Scan diverged on three: `--interpret`
 was passed everywhere except FreeBSD, `--max-rss-gb` took a different value per
@@ -282,8 +283,8 @@ Linux.
 
 postdoc drops the divergence. The LLM is configured through `SCAN_LLM`, which
 works identically everywhere, so `--interpret` — already deprecated in favour
-of `--llm` — is never passed. Only supervision differs, because systemd, rc.d
-and NSSM are different things.
+of `--llm` — is never passed. Only supervision differs, because systemd, rc.d,
+launchd and NSSM are different things.
 
 The deployment default is
 `LLM=http://10.9.8.149:9000/v1,http://10.9.8.14:9000/v1,https://router.atomdrift.net/v1,https://router2.atomdrift.net/v1`:
@@ -331,8 +332,9 @@ is chosen to avoid elsewhere.
 
 ## Deploying stands atomscan down
 
-Every deploy, on all three platforms, disables and stops scan's services before
-it installs postdoc. `make rollout` inherits this because it runs the same
+Every Linux, FreeBSD and Windows deploy disables and stops scan's services
+before it installs postdoc. The macOS deploy does not look for scan: there
+are no scan installs on macOS to stand down. `make rollout` inherits this because it runs the same
 `make deploy-worker` / `make deploy-server` on each host, and so does a deploy
 run by hand.
 
@@ -378,23 +380,28 @@ are retained. FreeBSD removes the corresponding scripts from
 `/usr/local/etc/rc.d` after confirming their supervisors and leftover atomscan
 processes stopped. Windows keeps the service registered with startup disabled.
 
-This happens on every deploy path, including the one the rollout drives, so
-there is no way to install postdoc on a host and leave scan running beside it.
+This happens on every deploy path on those platforms, including the one the
+rollout drives, so there is no way to install postdoc on such a host and leave
+scan running beside it.
 
 ## Memory
 
-postdoc resolves its own ceiling, `min(50% RAM, 32 GiB)`, and sheds work when
-it reaches it. The Linux server unit sets `MemoryMax=min(80% RAM, 128 GiB)`
-as a hard backstop and `MemoryLow` to half that allowance. Explicit
-`MEMORY_MAX`/`MEMORY_LOW` overrides are supported. Standalone workers default
-to 80% RAM without a reclaim-protected floor. The two are layered on purpose: a soft gate that refuses new work first, a kernel kill
-well above it that a `Restart=always` recovers from.
+postdoc resolves its own ceiling and sheds work when it reaches it: 85% of
+RAM, or of the cgroup limit when one is lower. A server with 8 GiB or less
+keeps 512 MiB back instead. The Linux server unit sets
+`MemoryMax=min(80% RAM, 128 GiB)` as a hard backstop and `MemoryLow` to half
+that allowance. Explicit `MEMORY_MAX`/`MEMORY_LOW` overrides are supported.
+Standalone workers default to 80% RAM without a reclaim-protected floor.
+Under either unit the cgroup limit is `MemoryMax`, so the ceiling is 85% of
+it. The two are layered on purpose: a soft gate that refuses new work first,
+a kernel kill above it that a `Restart=always` recovers from.
 
 **One consequence worth a decision.** Scan passed `--max-rss-gb -1` under
 systemd to turn the soft gate off entirely, reasoning that in-process
 throttling "would only turn a leak into a paused worker instead of a restart".
-That is real: a genuine leak now parks postdoc at 50% rather than growing to
-80% and being restarted, and nothing here notices a parked worker. If that
+That is real: a genuine leak now parks postdoc at its ceiling rather than
+growing to `MemoryMax` and being restarted, and nothing here notices a parked
+worker. If that
 trade is wrong, `--max-rss-gb -1` restores scan's behaviour — but it should be
 set explicitly with `MAX_RSS_GB=-1 make deploy-server`.
 
@@ -599,9 +606,10 @@ the script also sets `DPkg::Lock::Timeout "300"`, so a rollout's
 
 ## Other platforms
 
-**Dropped.** Bastille jails, macOS launchd, Alpine and OpenBSD cron,
-OmniOS SMF and Debian-over-SSH are all dropped. Scan carries deploy paths for
-them; postdoc supports Linux, FreeBSD and Windows and nothing else.
+**Dropped.** Bastille jails, Alpine and OpenBSD cron, OmniOS SMF and
+Debian-over-SSH are all dropped. Scan carries deploy paths for them; postdoc
+supports Linux, FreeBSD, macOS and Windows and nothing else.
 
 The service names still differ — `postdoc` and `postdoc-worker` against scan's
-`scan` and `scan-worker` — but they no longer coexist. See below.
+`scan` and `scan-worker` — but they no longer coexist. See
+[Deploying stands atomscan down](#deploying-stands-atomscan-down).
