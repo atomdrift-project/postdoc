@@ -35,81 +35,44 @@ Environment variables read at startup:
 | `SCAN_TOKEN`           | Atomdrift sign-in for a paid feed, in place of the saved `isotope13-api.json`. |
 | `CLEAVE_RAYON_THREADS` | Override the global analysis pool's width. Default is atomscan's: physical cores, plus half again on a wide x86 SMT host (all logical CPUs below 8 cores). |
 | `SCAN_MODELS_REPO`   | Model repository URL.                                        |
-| `SCAN_WHALE_POOL_THREADS` | Threads in each whale's private pool (below); `0` sends whales to the global pool. Default: a quarter of the physical cores, 2–16. |
-| `SCAN_SMALL_POOL_THREADS` | Threads in a small payload's private pool; `0` keeps small payloads on the global pool. Default: an eighth of the physical cores, 2–8. |
-| `SCAN_LANE_SHARE` | `0` pins every private pool at its tier width above. Default: a lane gets an even share of the physical cores among the requests in flight (never below its tier width), and a request alone on the box uses the global pool. |
-| `SCAN_WHALE_SLOTS` | Big whales analyzing at once; the rest wait. Default: an eighth of the physical cores, 1–8. |
-| `SCAN_SMALL_JOB_MB`  | Payloads above this many MiB are whales. Default 1. Shared with the slot lanes. |
-| `SCAN_BIG_JOB_MB`    | Payloads above this many MiB are *big* whales and take a `SCAN_WHALE_SLOTS` slot. Default 8. |
-| `SCAN_LLM_CONCURRENCY` | In-flight LLM calls per process (default: physical cores, 4–16). |
-| `SCAN_LLM_BACKGROUND_CONCURRENCY` | Of those, how many queue work (a worker job, serve's own puller) may hold at once; the rest are reserved for requests with a caller waiting. Default: a quarter, at least one. vLLM shares each prefill step across every running request, so this is what keeps the fleet's background calls from setting serve's latency floor. |
-| `SCAN_LLM_SYSTEM_PROMPT_FILE` | Replace the built-in LLM system prompt with this file's contents (prompt-tuning A/B). Verdict caches key on the prompt text, so an override never replays built-in verdicts. |
-| `SCAN_INTERPRET_BUDGET_BYTES` | Byte budget for the primary artifact's LLM render; over budget, low-severity member files are dropped first. Default 98304. cleave's tiny view already caps each file at 12 KiB of context windows (`CLEAVE_TINY_LEGACY_WINDOWS=1` restores the uncapped windows, `CLEAVE_TINY_NO_RELABEL=1` the pre-2026-09-06 composite handling). |
 
-Every payload analyzes on a rayon pool of its own rather than on the global
-pool, sized by load: an even share of the physical cores among the requests
-in flight, floored at `SCAN_SMALL_POOL_THREADS` at or below
-`SCAN_SMALL_JOB_MB` and `SCAN_WHALE_POOL_THREADS` above it; a request that
-is alone on the box runs on the global pool instead. The floors are the
-widths measured best at concurrency 8 (64 cores / 8 = 8 for small), but at
-concurrency 1 a fixed 8-thread lane left 120 threads idle: purls-128 p90
-1.63 s against 1.12 s on the global pool, wall 164 → 111 s (2026-09-06). Each pool is built for one
-analysis and dropped after it (reusing idle pools measured as a wash). Every analysis runs on a blocking thread, so its inner parallel work is
-injected into a rayon pool from outside, and rayon workers only take injected
-work when their own queues are empty; while one 40 MB wheel's members fill
-those queues, every package that shares the pool waits. A single shared whale
-pool was the first cut (2026-09-05, 64 cores, concurrency 8 over 128 real
-PURLs): the p90 fell from 5.3s to 4.1s, but three 36–254 MB wheels in flight
-then starved each other and any 1–5 MB package that landed on the same pool
-for the whole 200s sweep. With a private pool per whale the same sweep runs in
-53s at 145 analyses/min, p99 31s, and each whale finishes in the 25–40s it
-takes alone. Big whales (`SCAN_BIG_JOB_MB`) also take one of
-`SCAN_WHALE_SLOTS`, so a burst queues instead of oversubscribing the host;
-mid-size payloads never wait. Sized to the host: a 4-core box runs one whale
-at a time on 2 threads, a 128-core box up to eight on 16 each. A whale's
-analysis tells cleave it owns its pool (`AnalysisOptions::dedicated_pool`),
-so it neither takes one of the shared pool's bounded inner-parallel owner
-slots (`CLEAVE_INNER_PARALLEL_OWNERS`, threads/32) nor counts as in flight
-there — otherwise four whales held all four slots for 30s each and every
-small package meanwhile analyzed its members serially, 2.5× slower than
-alone. With that exemption the 128-PURL sweep's p90 is 1.7–1.9s (LLM off) at
-160 analyses/min; raising the owner cap instead (8 or 16) lowers the p50 but
-lifts the p90 to 2.3–3.1s, so the cap stays where it is. Giving small
-payloads private pools as well (8 threads each, measured better than 16 for
-them) took the 256-PURL sweep from p50 0.48s to 0.36s, mean 1.64s to 1.3s
-and 205 to 235 analyses/min; nothing on the global pool then competes for
-the owner slots at all.
+The variables that size pools and the LLM are under
+[Performance tuning](#performance-tuning).
 
-The server also flushes cleave's learned regex list (`regex-warm-v1.json` in
-the cache dir) every 30s, so the next start prewarms the ~24k first-use trait
-regex compiles this workload needs instead of paying them on its first
-requests.
-
-Each completed request logs `phases="purl:fetch=53 cleave:analyze=555 …"`
-(milliseconds per phase, in order) next to `elapsed_ms`, so a server log
-attributes latency without a profiler: `purl:fetch` is registry lookup and
-download (overlapped), `whale:lane` the wait for a big-whale slot,
-`cleave:analyze` the analysis proper, `classify:report` features, model and
-dependency follow-up.
+### Startup and rule updates
 
 The listener binds before the model is loaded. While loading, an analysis
 gets 503 with code `starting`. Poll `/_/health` until it answers `ok`.
 
 Models and traits are refreshed at startup, which is also what installs traits
 on a fresh host, and again every 10 minutes while serving: a new ruleset or
-model bundle is validated and swapped in without a restart, and a request keeps
-the bundle it started with. A renewal that fails keeps the rules in use. The
-server is the only process on its host that fetches; its idle worker reloads
-within a minute of each install. `-u` forces the refresh even when the local copy looks
-current; `--no-update` (before the subcommand) skips it and pins the installed
-rules for the run. A traits refresh that
-fails, for any reason, stops the start: the process exits with the reason, so a
-rollout sees the host fail and its supervisor keeps retrying, rather than
-serving rules nobody deployed. A host meant to run on the rules it already has
-starts with `--no-update`. A models or filter refresh that fails is logged and
-ridden out on what is installed. If traits still cannot be resolved afterwards
-the server never reports ready: `/_/health` returns 503 `failed` and the log
-names the path, rather than reporting healthy and failing every analysis.
+model bundle is validated and swapped in without a restart, and a request
+keeps the bundle it started with. A renewal that fails keeps the rules in use.
+The server is the only process on its host that fetches; its idle worker
+reloads within a minute of each install.
+
+`-u` forces the refresh even when the local copy looks current; `--no-update`
+(before the subcommand) skips it and pins the installed rules for the run.
+
+A traits refresh that fails, for any reason, stops the start: the process
+exits with the reason, so a rollout sees the host fail and its supervisor
+keeps retrying, rather than serving rules nobody deployed. A host meant to run
+on the rules it already has starts with `--no-update`.
+
+A models or filter refresh that fails is logged and ridden out on what is
+installed. If traits still cannot be resolved afterwards the server never
+reports ready: `/_/health` returns 503 `failed` and the log names the path,
+rather than reporting healthy and failing every analysis.
+
+## Example session
+
+    $ postdoc serve --bind 127.0.0.1:49999 --workers 4 --token-file ~/.tok/scan
+    $ AUTH="Authorization: Bearer $(cat ~/.tok/scan)"
+    $ curl -s http://127.0.0.1:49999/_/health
+    ok
+    $ curl -s -H "$AUTH" -X POST \
+        'http://127.0.0.1:49999/v1/analyze?purl=pkg:npm/left-pad@1.3.0' | jq .decision
+    "allow"
 
 ## Authentication
 
@@ -165,49 +128,55 @@ this API; forager talks only to hopper.
 
 ### Deploy
 
-`make deploy-server` installs a long-lived `postdoc serve`. For current
-platform commands and deployment options, see [DEPLOY.md](DEPLOY.md).
+`make deploy-server` installs a long-lived `postdoc serve`: the `postdoc`
+systemd service on Linux, the `postdoc` rc.d service on FreeBSD, the
+`dev.atomdrift.postdoc` LaunchDaemon on macOS, and the `postdoc` NSSM
+service on Windows. [DEPLOY.md](DEPLOY.md) has the settings, the memory
+limits and the platform differences.
 
-Linux installs the `postdoc` systemd service, FreeBSD the `postdoc` rc.d
-service, macOS the `dev.atomdrift.postdoc` LaunchDaemon, and Windows the
-`postdoc` NSSM service. The API token
-comes from `~/.tok/scan` by default (`SCAN_TOKEN_FILE` overrides the source),
-is installed as `<state>/.tok/scan`, and is passed as `--token-file`. This
-preserves the credential Beamline already sends in `SCAN_TOKEN` throughout the
-mixed-fleet transition. The token is read at startup, so rotation requires a
-service restart. Give clients the token from `~/.tok/scan`.
+The deploy keeps the loopback bind and always requires the API token. The
+token comes from `~/.tok/scan` (`SCAN_TOKEN_FILE` overrides the source), is
+installed as `<state>/.tok/scan`, and is passed as `--token-file`. It is the
+credential Beamline already sends as `SCAN_TOKEN`. Give clients the token
+from `~/.tok/scan`.
 
-#### Uploading to hopper
+A server that calls hopper needs a second, unrelated credential.
+`~/.tok/scan` authenticates clients to this server; `~/.tok/hopper` (or
+`HOPPER_TOKEN_FILE`) authenticates this server to hopper. See
+[WORKERS.md](WORKERS.md#authenticating-to-hopper). A server deploys with the
+default hopper; `URL=` names another, and `HOPPER=none` deploys without one.
 
-The hopper URL is optional for a server:
+Cloudflare Tunnel setup is managed separately from these scripts.
 
-    make deploy-server URL=https://hopper-host
+## Security
 
-When the server calls hopper, `~/.tok/hopper` (or `HOPPER_TOKEN_FILE`) is a
-second, unrelated credential: `~/.tok/scan` authenticates clients to this
-server, while `~/.tok/hopper` authenticates this server to hopper. See
-[WORKERS.md](WORKERS.md#authenticating-to-hopper).
+The server is built for trusted networks. The defaults reflect that.
 
-Deployment options and service-specific settings are documented in
-[DEPLOY.md](DEPLOY.md). The service scripts preserve the loopback bind and
-require the API token; they do not enable unauthenticated access by default.
-
-Cloudflare Tunnel setup is managed separately from these service scripts.
-
-Memory limits and scheduling settings are described in [DEPLOY.md](DEPLOY.md).
-
-See [DEPLOY.md](DEPLOY.md) for supported service settings and platform
-differences.
+- **Bind is loopback.** Do not change `--bind` without thinking about
+  what else can now reach it.
+- **Authentication is mandatory; there is no TLS.** `serve` will not start
+  without `--token-file`. Terminate TLS in front of it (the tunnel does).
+- **No loopback-trusted routes.** `/analyze-path`, `/_/reload` and
+  `/_/update` were removed, so tunnel loopback is never treated as
+  local trust.
+- **Filenames are sanitised.** Alnum plus `_.-` only. `..` is
+  collapsed. The result is truncated to 63 bytes. The original name is
+  never used on disk.
+- **`--allow-cidr` is a footgun if `--bind` is loopback.** The CIDR
+  list cannot match a loopback peer. The server logs a warning at
+  startup; read it.
+- **Body size is capped** by `--max-size-mb` and enforced during
+  streaming, not after.
+- **RSS is capped.** New requests get 503 once the process exceeds
+  the limit. The auto value is 85 % of RAM, or of the cgroup limit when
+  lower, and assumes 16 GiB of RAM when neither can be read; `-1` disables
+  the check (use only behind `MemoryMax=` or
+  equivalent).
+- **Concurrency is a hard semaphore.** When `--workers` slots are
+  full, new requests get 429 immediately. There is no queue.
+- **Static analysis only.** No untrusted code is executed. External analysis tools run under process supervision.
 
 ## Endpoints
-
-### Removed legacy routes
-
-`POST /analyze`, `POST /analyze-purl`, `POST /analyze-path`, `GET /lookup`,
-`POST /_/reload`, `POST /_/update`, `GET /_/info`, `GET /_/memory`,
-`GET /_/requests`, `GET /_/threads` and `GET /_/metrik` were removed: no caller
-used them. Rules/model updates happen on their own (above), not by API
-call. Metrics are pushed over OTLP (below), not scraped.
 
 ### `GET /v1/lookup`
 
@@ -542,6 +511,14 @@ A server whose analyses all end `unretrievable` while its peers' do not
 has lost its registry egress; `/_/stats` cannot show that, because a box
 failing every fetch in two seconds looks idle and fast.
 
+### Removed legacy routes
+
+`POST /analyze`, `POST /analyze-purl`, `POST /analyze-path`, `GET /lookup`,
+`POST /_/reload`, `POST /_/update`, `GET /_/info`, `GET /_/memory`,
+`GET /_/requests`, `GET /_/threads` and `GET /_/metrik` were removed: no caller
+used them. Rules/model updates happen on their own ([Running the server](#running-the-server)), not by API
+call. Metrics are pushed over OTLP (above), not scraped.
+
 ## Status codes
 
 | Code | Cause                                                                   |
@@ -726,40 +703,79 @@ no per-request override.
 
 See scan's `docs/JSON.md` for the full `fires_at` encoding.
 
-## Security
+## Performance tuning
 
-The server is built for trusted networks. The defaults reflect that.
+The defaults are measured. These variables, read at startup, override them:
 
-- **Bind is loopback.** Do not change `--bind` without thinking about
-  what else can now reach it.
-- **Authentication is mandatory; there is no TLS.** `serve` will not start
-  without `--token-file`. Terminate TLS in front of it (the tunnel does).
-- **No loopback-trusted routes.** `/analyze-path`, `/_/reload` and
-  `/_/update` were removed, so tunnel loopback is never treated as
-  local trust.
-- **Filenames are sanitised.** Alnum plus `_.-` only. `..` is
-  collapsed. The result is truncated to 63 bytes. The original name is
-  never used on disk.
-- **`--allow-cidr` is a footgun if `--bind` is loopback.** The CIDR
-  list cannot match a loopback peer. The server logs a warning at
-  startup; read it.
-- **Body size is capped** by `--max-size-mb` and enforced during
-  streaming, not after.
-- **RSS is capped.** New requests get 503 once the process exceeds
-  the limit. The auto value is 85 % of RAM, or of the cgroup limit when
-  lower, and assumes 16 GiB of RAM when neither can be read; `-1` disables
-  the check (use only behind `MemoryMax=` or
-  equivalent).
-- **Concurrency is a hard semaphore.** When `--workers` slots are
-  full, new requests get 429 immediately. There is no queue.
-- **Static analysis only.** No untrusted code is executed. External analysis tools run under process supervision.
+| Variable               | Effect                                                       |
+| ---------------------- | ------------------------------------------------------------ |
+| `SCAN_WHALE_POOL_THREADS` | Threads in each whale's private pool (below); `0` sends whales to the global pool. Default: a quarter of the physical cores, 2–16. |
+| `SCAN_SMALL_POOL_THREADS` | Threads in a small payload's private pool; `0` keeps small payloads on the global pool. Default: an eighth of the physical cores, 2–8. |
+| `SCAN_LANE_SHARE` | `0` pins every private pool at its tier width above. Default: a lane gets an even share of the physical cores among the requests in flight (never below its tier width), and a request alone on the box uses the global pool. |
+| `SCAN_WHALE_SLOTS` | Big whales analyzing at once; the rest wait. Default: an eighth of the physical cores, 1–8. |
+| `SCAN_SMALL_JOB_MB`  | Payloads above this many MiB are whales. Default 1. Shared with the slot lanes. |
+| `SCAN_BIG_JOB_MB`    | Payloads above this many MiB are *big* whales and take a `SCAN_WHALE_SLOTS` slot. Default 8. |
+| `SCAN_LLM_CONCURRENCY` | In-flight LLM calls per process (default: physical cores, 4–16). |
+| `SCAN_LLM_BACKGROUND_CONCURRENCY` | Of those, how many queue work (a worker job, serve's own puller) may hold at once; the rest are reserved for requests with a caller waiting. Default: a quarter, at least one. vLLM shares each prefill step across every running request, so this is what keeps the fleet's background calls from setting serve's latency floor. |
+| `SCAN_LLM_SYSTEM_PROMPT_FILE` | Replace the built-in LLM system prompt with this file's contents (prompt-tuning A/B). Verdict caches key on the prompt text, so an override never replays built-in verdicts. |
+| `SCAN_INTERPRET_BUDGET_BYTES` | Byte budget for the primary artifact's LLM render; over budget, low-severity member files are dropped first. Default 98304. cleave's tiny view already caps each file at 12 KiB of context windows (`CLEAVE_TINY_LEGACY_WINDOWS=1` restores the uncapped windows, `CLEAVE_TINY_NO_RELABEL=1` the pre-2026-09-06 composite handling). |
 
-## Example session
+### Why every payload gets its own pool
 
-    $ postdoc serve --bind 127.0.0.1:49999 --workers 4 --token-file ~/.tok/scan
-    $ AUTH="Authorization: Bearer $(cat ~/.tok/scan)"
-    $ curl -s http://127.0.0.1:49999/_/health
-    ok
-    $ curl -s -H "$AUTH" -X POST \
-        'http://127.0.0.1:49999/v1/analyze?purl=pkg:npm/left-pad@1.3.0' | jq .decision
-    "allow"
+Every payload analyzes on a rayon pool of its own rather than on the global
+pool, sized by load: an even share of the physical cores among the requests in
+flight, floored at `SCAN_SMALL_POOL_THREADS` at or below `SCAN_SMALL_JOB_MB`
+and `SCAN_WHALE_POOL_THREADS` above it; a request that is alone on the box
+runs on the global pool instead. The floors are the widths measured best at
+concurrency 8 (64 cores / 8 = 8 for small), but at concurrency 1 a fixed
+8-thread lane left 120 threads idle: purls-128 p90 1.63 s against 1.12 s on
+the global pool, wall 164 → 111 s (2026-09-06). Each pool is built for one
+analysis and dropped after it (reusing idle pools measured as a wash).
+
+Every analysis runs on a blocking thread, so its inner parallel work is
+injected into a rayon pool from outside, and rayon workers only take injected
+work when their own queues are empty; while one 40 MB wheel's members fill
+those queues, every package that shares the pool waits.
+
+A single shared whale pool was the first cut (2026-09-05, 64 cores,
+concurrency 8 over 128 real PURLs): the p90 fell from 5.3s to 4.1s, but three
+36–254 MB wheels in flight then starved each other and any 1–5 MB package that
+landed on the same pool for the whole 200s sweep. With a private pool per
+whale the same sweep runs in 53s at 145 analyses/min, p99 31s, and each whale
+finishes in the 25–40s it takes alone.
+
+Big whales (`SCAN_BIG_JOB_MB`) also take one of `SCAN_WHALE_SLOTS`, so a burst
+queues instead of oversubscribing the host; mid-size payloads never wait.
+Sized to the host: a 4-core box runs one whale at a time on 2 threads, a
+128-core box up to eight on 16 each.
+
+A whale's analysis tells cleave it owns its pool
+(`AnalysisOptions::dedicated_pool`), so it neither takes one of the shared
+pool's bounded inner-parallel owner slots (`CLEAVE_INNER_PARALLEL_OWNERS`,
+threads/32) nor counts as in flight there — otherwise four whales held all
+four slots for 30s each and every small package meanwhile analyzed its members
+serially, 2.5× slower than alone. With that exemption the 128-PURL sweep's p90
+is 1.7–1.9s (LLM off) at 160 analyses/min; raising the owner cap instead (8 or
+16) lowers the p50 but lifts the p90 to 2.3–3.1s, so the cap stays where it
+is.
+
+Giving small payloads private pools as well (8 threads each, measured better
+than 16 for them) took the 256-PURL sweep from p50 0.48s to 0.36s, mean 1.64s
+to 1.3s and 205 to 235 analyses/min; nothing on the global pool then competes
+for the owner slots at all.
+
+### Warm starts
+
+The server also flushes cleave's learned regex list (`regex-warm-v1.json` in
+the cache dir) every 30s, so the next start prewarms the ~24k first-use trait
+regex compiles this workload needs instead of paying them on its first
+requests.
+
+### Where the time went
+
+Each completed request logs `phases="purl:fetch=53 cleave:analyze=555 …"`
+(milliseconds per phase, in order) next to `elapsed_ms`, so a server log
+attributes latency without a profiler: `purl:fetch` is registry lookup and
+download (overlapped), `whale:lane` the wait for a big-whale slot,
+`cleave:analyze` the analysis proper, `classify:report` features, model and
+dependency follow-up.

@@ -1,50 +1,50 @@
 # postdoc
 
-postdoc runs the Atomdrift analysis engines over software artifacts. It
-reports one verdict per artifact, and what each engine said. It replaces
-`atomscan worker` and `atomscan serve`.
-
-- `postdoc worker` claims jobs from hopper and posts results. No listener.
-- `postdoc serve` answers the `/v1` HTTP API on 127.0.0.1:49999.
+postdoc is the analysis daemon of the Atomdrift fleet. It runs each software
+artifact through several scanning engines and reports one verdict, with
+what each engine said. It runs on Linux, FreeBSD, macOS and Windows.
 
 ## Why
 
-- A release that looks clean alone can still have added something. When
-  hopper holds an earlier release, isomer judges the difference.
-- postdoc holds no thresholds, rules or prompts. The verdict is the worse
-  of scan's and isomer's, and names the engine that decided it.
-- One binary and one set of defaults: Linux, FreeBSD, macOS, Windows.
+[scan](https://github.com/atomdrift-project/scan) is one engine. Its daemons,
+`atomscan worker` and `atomscan serve`, can report only what scan thinks.
+postdoc replaces both, so that several engines can judge the same artifact:
 
-## Before you deploy
+| Engine                       | Question                                   |
+| ---------------------------- | ------------------------------------------ |
+| scan                         | Is this file malicious?                    |
+| isomer                       | What did this release add to the last one? |
+| ClamAV, malcontent, GuardDog | What do other scanners say? Optional.      |
 
-- Analysis is static. Samples are unpacked and parsed, not executed.
-- Both daemons fetch the packages and URLs that a sample names.
-- Sample content goes to the LLM endpoints. `LLM=` turns that off.
-- `serve` has no TLS. Every route but `/_/health` requires a bearer token.
-- Except on macOS, a deploy stops and disables atomscan services.
-- On Linux the service runs as user `postdoc` under systemd: no
-  capabilities, a system call filter, a read-only system, a memory limit.
+postdoc adds no opinion of its own. The verdict is the worse of scan's and
+isomer's, and names the engine that decided it. The other scanners are
+reported beside the verdict and never change it.
+
+## Modes
+
+- `postdoc worker` takes jobs from hopper, the fleet's queue and sample
+  store, and posts results back. It listens on no port.
+- `postdoc serve` answers analysis requests over HTTP on 127.0.0.1:49999.
 
 ## Deploy
 
-Put one credential per file in `~/.tok/`. The deploy installs each for the
-service account, mode 0600 on Unix. None appears in argv or environment.
-
-| File     | Holds                       | Needed               |
-| -------- | --------------------------- | -------------------- |
-| `hopper` | hopper token                | unless `HOPPER=none` |
-| `scan`   | API bearer token, 16+ bytes | by a server          |
-| `rules`  | rule feed token             | unless `FEED=oss`    |
-| `llm`    | LLM endpoint key            | unless `LLM=`        |
-
-Run as yourself; the scripts call doas or sudo. `HOPPER` and `LLM` default
-to Atomdrift's hosts, so name your own:
+Run make on the target host as yourself. The scripts call doas or sudo.
 
     make deploy-worker HOPPER=https://hopper.example LLM=http://llm.example/v1
-    make deploy-server HOPPER=none LLM= FEED=oss    # stands alone
-    make rollout DRY_RUN=1                          # plan a fleet redeploy
+    make deploy-server HOPPER=none LLM= FEED=oss    # no queue, no LLM
 
-A deploy pulls, builds, installs upx, innoextract and 7z, and starts the
-service. `BIND=` and `ALLOW_CIDR=` expose a server; put TLS in front of it.
+`HOPPER` and `LLM` default to Atomdrift's own hosts; name yours. A deploy
+builds postdoc, installs upx, innoextract and 7z, and starts a supervised
+service. Except on macOS it first stops atomscan's services. Credentials
+come from files in `~/.tok/`: `hopper` (queue), `scan` (API token, servers
+only), `rules` (rule feed, unless `FEED=oss`) and `llm` (unless `LLM=`).
 
-See [docs/](docs/): DEPLOY, SERVER_API, WORKERS, DESIGN. License: Apache-2.0.
+## Security
+
+- Samples are unpacked and parsed, not executed.
+- Both modes fetch the packages and URLs that a sample names.
+- Sample content is sent to the LLM endpoints unless `LLM=` is set.
+- `serve` requires a bearer token and has no TLS. Put TLS in front of it.
+- On Linux the service runs unprivileged in a systemd sandbox.
+
+More in [docs/](docs/): DEPLOY, SERVER_API, WORKERS, JSON. License: Apache-2.0.

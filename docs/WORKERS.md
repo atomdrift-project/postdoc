@@ -12,13 +12,6 @@ the result every worker posts.
 
     postdoc worker --url http://hopper-host:8081
 
-With `--scanners` (`POSTDOC_SCANNERS`) naming any of `clamav`,
-`malcontent` and `guarddog`, every sample is also scanned by them, and their
-findings are posted beside the verdict under `scanners`
-([JSON.md](JSON.md#other-scanners)). The default is `none`. Each one named is
-checked at startup, and a worker without one it was asked for refuses to
-start: `make scanners` installs them.
-
 `--url` is required. Everything else has a sensible default.
 
 | Flag             | Default          | Meaning                                                                  |
@@ -28,11 +21,18 @@ start: `make scanners` installs them.
 | `--workers` (`-j`) | auto           | Concurrent analysis slots.                                               |
 | `--max-rss-gb`   | `0` (auto)       | RSS ceiling. Auto = 85 % of RAM, or of the cgroup limit when lower. `-1` disables. |
 | `--data-dir`     | none             | Local file root. When set, the worker reads files locally instead of fetching them; SHA-256 is verified before use. |
-| `--nice`         | `18`             | `nice(2)` value applied at startup. `0` leaves priority unchanged.       |
+| `--nice`         | `18`             | `nice(2)` value applied at startup. `0` leaves priority unchanged; a Unix deploy passes `0`, so the worker keeps the priority its supervisor gave it. |
 | `--no-update`    | off              | Skip the startup rules refresh and pin the on-disk rules for the run. Without it, a traits refresh that fails stops the worker from starting, and rules and models are renewed every 10 minutes. |
 
 The same environment variables apply as for the server:
 `CLEAVE_TRAITS_DIR`, `CLEAVE_RAYON_THREADS`, `SCAN_MODELS_REPO`.
+
+With `--scanners` (`POSTDOC_SCANNERS`) naming any of `clamav`,
+`malcontent` and `guarddog`, every sample is also scanned by them, and their
+findings are posted beside the verdict under `scanners`
+([JSON.md](JSON.md#other-scanners)). The default is `none`. Each one named is
+checked at startup, and a worker without one it was asked for refuses to
+start: `make scanners` installs them.
 
 ### Authenticating to hopper
 
@@ -85,15 +85,18 @@ That path is gone: `~/.tok/hopper` is the only file the worker reads.
    `/v1/analyze?full=1` with, plus the worker's name and the analysis
    time. A failed analysis posts its error instead.
 5. **Sleep.** If the queue was empty on the last claim, the worker
-   sleeps `--poll-secs` before trying again.
+   sleeps two seconds before trying again.
 
 ## Resource discipline
 
-The worker is designed to share a host with other work.
+Run by hand, the worker is built to share a host with other work. A
+deployed worker is given the whole host instead: on Linux and FreeBSD its
+supervisor runs it at nice -20, and the deploy passes `--nice 0` so the
+worker keeps that priority ([DEPLOY.md](DEPLOY.md)).
 
 - **Nice.** The default `--nice 18` keeps analysis bursts from
-  starving interactive processes. Unprivileged callers can only raise
-  the nice value, never lower it; pass `0` when profiling.
+  starving interactive processes on a shared host. Unprivileged callers
+  can only raise the nice value, never lower it; pass `0` when profiling.
 - **RSS ceiling.** When current RSS exceeds the limit, the worker
   *pauses claims* — it does not abort jobs in flight. It will resume
   once memory drops. Auto-resolves to 85 % of system RAM, or of the
