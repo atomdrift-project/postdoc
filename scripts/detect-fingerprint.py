@@ -10,21 +10,72 @@ import pathlib
 import sys
 
 
+def v8_fingerprint(path, header, lines, content):
+    """Version 8 consists of a scan header, file records and report records."""
+    count = header["files"]
+    if type(count) is not int or count < 1:
+        raise ValueError(f"{path}: invalid file count")
+    files = []
+    reports = []
+    digest = hashlib.sha256()
+    if content:
+        # Only the timestamp and duration vary with the benchmark run.
+        for key in ("at", "ms"):
+            header["scan"].pop(key, None)
+        digest.update(json.dumps(header, sort_keys=True).encode())
+    lines_read = 0
+    for lines_read, line in enumerate(lines, start=1):
+        record = json.loads(line)
+        if lines_read <= count:
+            files.append({"id": record["sha256"], "type": record.get("type"),
+                          "verdict": record.get("verdict")})
+            if record.get("report"):
+                reports.append(record["report"])
+        else:
+            report_index = lines_read - count - 1
+            actual = hashlib.sha256(line.rstrip("\n").encode()).hexdigest()
+            if report_index >= len(reports) or actual != reports[report_index]:
+                raise ValueError(f"{path}: unexpected or corrupt report {report_index}")
+        if content:
+            digest.update(line.encode())
+    if lines_read != count + len(reports):
+        raise ValueError(f"{path}: incomplete file or report records")
+    result = {"file": path.stem, "files": files}
+    if content:
+        result["content_sha256"] = digest.hexdigest()
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("response_dir", type=pathlib.Path)
     parser.add_argument("--content", action="store_true",
-                        help="also hash complete raw findings and ML output, excluding only ML analyzed_at")
+                        help="also hash complete raw findings and ML output, excluding scan timestamps and elapsed times")
     args = parser.parse_args()
     response_dir = args.response_dir
     fingerprint = []
     for path in sorted(response_dir.glob("*.json")):
-        text = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8") as stream:
+            first = stream.readline()
+            try:
+                header = json.loads(first)
+            except json.JSONDecodeError:
+                header = None  # Pretty-printed JSON spans several lines.
+            # A slow server upload can emit progress before the v8 header.
+            while isinstance(header, dict) and header.get("state") == "analyzing":
+                first = stream.readline()
+                if not first:
+                    raise ValueError(f"{path}: stream ended without a terminal result")
+                header = json.loads(first)
+            if isinstance(header, dict) and header.get("v") == 8 and "scan" in header:
+                fingerprint.append(v8_fingerprint(path, header, stream, args.content))
+                continue
+            text = first + stream.read()
         try:
             response = json.loads(text)
         except json.JSONDecodeError:
             # v1 switches long requests to NDJSON progress plus a final result.
-            messages = [json.loads(line) for line in text.splitlines() if line.strip()]
+            messages = [json.loads(line) for line in text.split("\n") if line.strip()]
             if not messages or messages[-1].get("state") == "analyzing":
                 raise ValueError(f"{path}: stream ended without a terminal result")
             response = messages[-1]

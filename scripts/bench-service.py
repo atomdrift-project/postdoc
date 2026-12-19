@@ -116,15 +116,15 @@ def main():
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--traits", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--workers", type=int, default=192)
-    parser.add_argument("--clients", type=int, default=20)
+    parser.add_argument("--workers", type=int, help="override automatic server slot count")
+    parser.add_argument("--clients", type=int, help="concurrent requests (default up to 20, bounded by slots)")
     parser.add_argument("--timeout", type=float, default=7200)
     parser.add_argument("--memory-gb", type=int, default=64)
-    parser.add_argument("--max-rss-gb", type=int, default=54)
+    parser.add_argument("--max-rss-gb", type=int, default=0)
     parser.add_argument("--tmp-gb", type=int, default=16)
     parser.add_argument("--gate", type=int)
     args = parser.parse_args()
-    if min(args.workers, args.clients, args.memory_gb, args.tmp_gb) < 1:
+    if any(n is not None and n < 1 for n in (args.workers, args.clients, args.memory_gb, args.tmp_gb)):
         parser.error("worker/client counts and memory sizes must be positive")
     if args.timeout <= 0:
         parser.error("timeout must be positive")
@@ -181,9 +181,11 @@ def main():
                    "-p", "UnsetEnvironment=SCAN_HOPPER SCAN_IDLE_WORKER_SLOTS SCAN_LLM SCAN_INTERPRET SCAN_TOKEN_FILE HOPPER_TOKEN_FILE HOPPER_TOKEN SCAN_HEAP_PROFILE_DIR"]
         command.extend("--setenv=" + k + "=" + v for k, v in env.items())
         command.extend([str(args.binary.resolve()), "serve", "--bind", f"127.0.0.1:{port}",
-                        "--token-file", str(token_file.resolve()), "--workers", str(args.workers), "--max-rss-gb", str(args.max_rss_gb),
+                        "--token-file", str(token_file.resolve()), "--max-rss-gb", str(args.max_rss_gb),
                         "--analysis-timeout", "0",
                         "--no-update", "--mode", "slow"])
+        if args.workers is not None:
+            command.extend(["--workers", str(args.workers)])
         launched = True
         subprocess.run(command, check=True)
         service_started = time.monotonic()
@@ -231,7 +233,8 @@ def main():
                     if stats["idle_worker"]["running"]:
                         raise RuntimeError("idle worker must be disabled for foreground benchmarks")
                     (output / "stats-before.json").write_text(json.dumps(stats, indent=2) + "\n")
-                    executor = ThreadPoolExecutor(max_workers=args.clients)
+                    clients = args.clients or min(20, stats["slots"])
+                    executor = ThreadPoolExecutor(max_workers=clients)
                     foreground_cpu_start = cpu(group)
                     foreground_started = time.monotonic()
                     futures = [executor.submit(upload, port, root, row, responses, args.timeout)
@@ -253,7 +256,7 @@ def main():
         if stats["idle_worker"]["running"]:
             raise RuntimeError("idle worker started during foreground benchmark")
         (output / "stats-after.json").write_text(json.dumps(stats, indent=2) + "\n")
-        summary = {"foreground_jobs": len(foreground), "idle_worker_enabled": False,
+        summary = {"foreground_jobs": len(foreground), "clients": clients, "idle_worker_enabled": False,
                    "ready_s": ready_at - service_started,
                    "foreground_wall_s": foreground_finished - foreground_started,
                    "service_wall_s": time.monotonic() - service_started,

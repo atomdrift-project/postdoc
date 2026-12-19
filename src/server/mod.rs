@@ -217,8 +217,8 @@ pub(crate) struct Startup {
     pub(crate) max_size_mb: usize,
     /// The process RSS ceiling (`--max-rss-gb`).
     pub(crate) max_rss: scan::memory::MaxRssPolicy,
-    /// Concurrent request slots. `None` takes the worker default.
-    pub(crate) workers: Option<NonZeroUsize>,
+    /// Concurrent request slots after sizing or an explicit override.
+    pub(crate) workers: NonZeroUsize,
     /// Comma-separated CIDRs allowed to reach non-loopback routes.
     pub(crate) allow_cidr: Option<String>,
     /// File holding the bearer token every route but `/_/health` requires.
@@ -257,10 +257,7 @@ impl Startup {
             .map_err(|e| anyhow::anyhow!("third-party scanners: {e:#}"))?;
         let rules = self.rules.resolve()?;
 
-        let workers = self
-            .workers
-            .unwrap_or_else(crate::worker::default_workers)
-            .get();
+        let workers = self.workers.get();
 
         let allow_cidrs = match self.allow_cidr {
             Some(ref list) => {

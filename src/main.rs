@@ -106,6 +106,7 @@ mod server;
 #[allow(unsafe_code)]
 mod suspend;
 mod temp_space;
+mod tuning;
 mod worker;
 
 /// The user agent postdoc sends hopper, which refuses a client that does not
@@ -130,9 +131,10 @@ const FETCH_CACHE_BYTES: u64 = 80 << 30;
 /// and the disagreement shows up as a host behaving unlike its neighbour.
 #[derive(Debug, clap::Args)]
 struct DaemonArgs {
-    /// Concurrent analysis slots. Default: three per physical core.
+    /// Concurrent analysis slots. Auto-sized for throughput in worker mode and
+    /// request latency in serve mode, within CPU and memory limits.
     ///
-    /// Slots outnumber cores because a job spends much of its life waiting on
+    /// Worker slots can outnumber cores because jobs spend time waiting on
     /// the network, not on CPU.
     #[arg(short = 'j', long, global = true)]
     workers: Option<NonZeroUsize>,
@@ -468,6 +470,19 @@ fn main() -> ExitCode {
         spool.cleanup_abandoned();
     }
 
+    let hardware = tuning::Hardware::detect(cli.daemon.max_rss_gb);
+    if matches!(cli.command, Command::Worker { .. } | Command::Serve { .. }) {
+        tracing::info!(?hardware, "detected analysis capacity");
+        if std::env::var_os("CLEAVE_RAYON_THREADS").is_none() {
+            // SAFETY: still single-threaded. The scan runtime reads this
+            // setting when it builds its global pool immediately below.
+            unsafe {
+                std::env::set_var("CLEAVE_RAYON_THREADS", hardware.rayon_threads().to_string())
+            };
+            tuning::AUTO_RAYON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     // The global analysis pool atomscan runs on: its measured width (SMT-aware;
     // `CLEAVE_RAYON_THREADS` overrides), 256 MB stacks for cleave's nested
     // archive recursion, threads demoted a scheduling notch and registered for
@@ -489,7 +504,7 @@ fn main() -> ExitCode {
         }
         scan::cache_cleanup::start(true);
     }
-    match run(cli) {
+    match run(cli, hardware) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("postdoc: {error:#}");
@@ -498,7 +513,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+fn run(cli: Cli, hardware: tuning::Hardware) -> anyhow::Result<ExitCode> {
     for (set, flag) in [
         (cli.global.local, "--local (or SCAN_LOCAL)"),
         (cli.global.offline, "--offline"),
@@ -570,7 +585,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let config = worker::Startup {
                 hopper_url,
                 name,
-                workers: cli.daemon.workers,
+                workers: cli
+                    .daemon
+                    .workers
+                    .unwrap_or_else(|| hardware.worker_slots()),
+                claim_limit: hardware.worker_claim_limit(),
                 max_rss: scan::memory::MaxRssPolicy::from_cli(cli.daemon.max_rss_gb.unwrap_or(0)),
                 nice,
                 data_dir,
@@ -627,7 +646,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 bind,
                 max_size_mb,
                 max_rss: scan::memory::MaxRssPolicy::from_cli(cli.daemon.max_rss_gb.unwrap_or(0)),
-                workers: cli.daemon.workers,
+                workers: cli
+                    .daemon
+                    .workers
+                    .unwrap_or_else(|| hardware.server_slots()),
                 allow_cidr,
                 token_file,
                 hopper,
@@ -799,7 +821,7 @@ mod tests {
             cli.daemon.max_rss_gb.is_none(),
             "unset means postdoc resolves its own ceiling"
         );
-        assert!(cli.daemon.workers.is_none(), "three per physical core");
+        assert!(cli.daemon.workers.is_none(), "automatic sizing");
         assert_eq!(nice, 18);
     }
 

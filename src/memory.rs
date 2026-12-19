@@ -30,10 +30,15 @@ pub(crate) fn worker_ceiling(policy: MaxRssPolicy) -> Option<NonZeroU64> {
     NonZeroU64::new(worker_max_rss_gb(policy).saturating_mul(GIB))
 }
 
+/// Shared by startup sizing and the worker's live admission gate.
+pub(crate) fn automatic_budget_gib(bytes: u64) -> u64 {
+    (bytes.saturating_mul(85) / 100 / GIB).max(1)
+}
+
 fn worker_max_rss_gb(policy: MaxRssPolicy) -> u64 {
     match policy {
         MaxRssPolicy::Disabled => 0,
-        MaxRssPolicy::Auto => std::cmp::max(1, (worker_memory_basis().bytes * 85 / 100) / GIB),
+        MaxRssPolicy::Auto => automatic_budget_gib(worker_memory_basis().bytes),
         MaxRssPolicy::Explicit(gb) => gb.get(),
     }
 }

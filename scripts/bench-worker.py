@@ -59,10 +59,10 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/release/postdoc"))
     parser.add_argument("--hopper", type=Path, default=Path("target/release/postdoc-bench-hopper"))
-    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--workers", type=int, help="override automatic worker slot count")
     parser.add_argument("--fetch", default="none", choices=["none", "all"])
     parser.add_argument("--timeout", type=float, default=3600)
-    parser.add_argument("--max-rss-gb", type=int, default=-1,
+    parser.add_argument("--max-rss-gb", type=int, default=0,
                         help="worker admission setting; use the same value for both runs")
     parser.add_argument("--allocator-config", default="",
                         help="jemalloc options for allocator tuning experiments")
@@ -72,7 +72,7 @@ def main():
     parser.add_argument("--scratch-root", type=Path,
                         help="create and clean private scratch under this directory (e.g. /tmp); default: output/scratch")
     args = parser.parse_args()
-    if not args.dataset.is_dir() or args.workers < 1:
+    if not args.dataset.is_dir() or (args.workers is not None and args.workers < 1):
         parser.error("dataset must be a directory and workers must be positive")
     for path in (args.binary, args.hopper):
         if not path.is_file() or not os.access(path, os.X_OK):
@@ -88,8 +88,17 @@ def main():
     output = args.output.resolve()
     if output == args.dataset.resolve() or args.dataset.resolve() in output.parents:
         parser.error("output must be outside the input dataset")
-    output.mkdir(parents=True, exist_ok=False)
     files = sorted(p for p in args.dataset.rglob("*") if p.is_file() and not p.is_symlink())
+    # The mock serves the entire manifest. Keep comparisons on the same
+    # eligible inputs instead of silently dropping jobs to meet a claim cap.
+    claim_mb = os.environ.get("SCAN_MAX_CLAIM_MB", "").strip()
+    if claim_mb:
+        if not claim_mb.isdecimal() or int(claim_mb) == 0:
+            parser.error("SCAN_MAX_CLAIM_MB must be a positive integer")
+        limit = int(claim_mb) * 1024**2
+        if any(path.stat().st_size > limit for path in files):
+            parser.error("dataset exceeds SCAN_MAX_CLAIM_MB for at least one file")
+    output.mkdir(parents=True, exist_ok=False)
     manifest = []
     for path in files:
         with path.open("rb") as stream:
@@ -132,7 +141,7 @@ def main():
         "tuning_env": {name: env[name] for name in (
             "SCAN_CLEAVE_CONCURRENCY", "SCAN_STAGED_BUFFER_MB",
             "SCAN_ARCHIVE_ESTIMATE_MULTIPLIER",
-            "SCAN_ADMISSION_CGROUP",
+            "SCAN_ADMISSION_CGROUP", "SCAN_HOST_FLOOR_MB", "SCAN_MAX_CLAIM_MB",
             "SCAN_SMALL_LANE", "SCAN_SMALL_JOB_MB",
             "SCAN_TAILS", "SCAN_PREFETCH_DEPTH", "SCAN_SJF", "SCAN_SJF_MAX_WAIT_SECS",
             "SCAN_SPOOL_DIR", "SCAN_SPOOL_ROOT", "SCAN_SPOOL_THRESHOLD_MB",
@@ -165,8 +174,9 @@ def main():
             if not port:
                 raise RuntimeError("mock hopper failed to start; see hopper.err")
             command = [str(args.binary.resolve()), "worker", "--url", f"http://127.0.0.1:{port}",
-                "--nice", "0", "--no-update", "--workers", str(args.workers),
-                "--max-rss-gb", str(args.max_rss_gb)]
+                "--nice", "0", "--no-update", "--max-rss-gb", str(args.max_rss_gb)]
+            if args.workers is not None:
+                command.extend(["--workers", str(args.workers)])
             started = time.monotonic()
             peak_kib = 0
             peak_mappings = 0
@@ -175,6 +185,10 @@ def main():
                 worker = subprocess.Popen(command, stdout=worker_log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
                 while worker.poll() is None:
                     elapsed = time.monotonic() - started
+                    if hopper.poll() is not None:
+                        raise RuntimeError("mock hopper exited early; see hopper.err")
+                    if "dataset exceeds max_bytes" in (output / "hopper.err").read_text():
+                        raise RuntimeError("dataset exceeds the worker claim limit; see hopper.err")
                     if elapsed > args.timeout:
                         raise TimeoutError(f"benchmark exceeded {args.timeout}s")
                     try:
@@ -226,6 +240,11 @@ def main():
                 subprocess.run([sys.executable, str(Path(__file__).with_name("detect-fingerprint.py")),
                                 str(output / "responses"), "--content"], stdout=fp, check=True)
             fingerprint = json.loads((output / "fingerprint.json").read_text())
+            # The hopper counts error posts as completions, including a broken
+            # download route that can drain the entire corpus in milliseconds.
+            for entry in fingerprint:
+                if str(entry.get("error", "")).startswith("download failed:"):
+                    raise RuntimeError(f"invalid benchmark: {entry['error']}")
             summary.update(process_wall_s=worker_wall_s,
                            harness_wall_s=time.monotonic() - started,
                            peak_rss_mib=peak_kib / 1024,

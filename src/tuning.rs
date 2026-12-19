@@ -1,0 +1,147 @@
+//! Startup sizing. Keep I/O overlap for pull workers and limit the number
+//! of foreground requests competing for the same analysis pool.
+use std::num::NonZeroUsize;
+
+/// An automatically chosen server pool must not override an idle child's
+/// own sizing when the child runs in a smaller cgroup.
+pub(crate) static AUTO_RAYON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const GIB: u64 = 1 << 30;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Hardware {
+    cores: usize,
+    logical: usize,
+    budget_gib: usize,
+}
+
+impl Hardware {
+    pub(crate) fn detect(max_rss_gb: Option<i64>) -> Self {
+        let tracker = crate::memory::worker_memory_basis();
+        Self::new(
+            cleave::memory_tracker::physical_cpu_count(),
+            cleave::memory_tracker::cpu_count(),
+            tracker.bytes,
+            max_rss_gb,
+        )
+    }
+
+    fn new(
+        physical: Option<usize>,
+        available: Option<usize>,
+        bytes: u64,
+        max_rss_gb: Option<i64>,
+    ) -> Self {
+        // available_parallelism accounts for affinity and Linux CPU quotas.
+        let logical = available.or(physical).unwrap_or(4).max(1);
+        let cores = physical
+            .unwrap_or_else(|| logical.div_ceil(2))
+            .clamp(1, logical);
+        let budget = match max_rss_gb.unwrap_or(0) {
+            0 => crate::memory::automatic_budget_gib(bytes),
+            n if n > 0 => (bytes / GIB).min(n.cast_unsigned()),
+            _ => bytes / GIB,
+        };
+        let budget_gib = usize::try_from(budget).unwrap_or(usize::MAX).max(1);
+        Self {
+            cores,
+            logical,
+            budget_gib,
+        }
+    }
+
+    pub(crate) fn worker_slots(self) -> NonZeroUsize {
+        // 2026-09-03 production replay: 16/32/48 slots on 16 cores used
+        // about 5/5/9 cores while waiting for fetches and second opinions.
+        // 2026-12-19 Fremont, 5 GiB admission: 90 triage inputs took
+        // 64.85 s at 4 slots/10 threads vs 66.37 s at 8/12. Extrapolate
+        // two slots per GiB above a 3 GiB allowance for the shared engine.
+        let memory_slots = self.budget_gib.saturating_sub(3).saturating_mul(2);
+        NonZeroUsize::new(self.cores.saturating_mul(3).min(memory_slots))
+            .unwrap_or(NonZeroUsize::MIN)
+    }
+
+    pub(crate) fn server_slots(self) -> NonZeroUsize {
+        // Fremont, 36 POSTs at 1/4 clients (2026-12-19): nearest-rank p95
+        // was 2.98/10.28 s at 10 threads and 4 slots, 3.69/10.14 at 6/4,
+        // 3.18/10.60 at 12/18. Four clients all fit. Higher client counts
+        // were not measured. Extrapolate one slot per physical core and
+        // one per GiB after shared state, leaving the pool free to parallelize each request.
+        NonZeroUsize::new(self.cores.min(self.budget_gib.saturating_sub(1)))
+            .unwrap_or(NonZeroUsize::MIN)
+    }
+
+    pub(crate) fn worker_claim_limit(self) -> Option<u64> {
+        // Fremont at MemoryHigh=6G stalled at 154/160 with large inputs,
+        // even after raising high to 6.75 GiB. The 151 inputs <=16 MiB
+        // finished in 179.67 s, peaking at 5486 MiB with zero high events.
+        (self.budget_gib <= 5).then_some(16 << 20)
+    }
+
+    pub(crate) fn rayon_threads(self) -> usize {
+        // At four slots the same 90-file run took 78.19 s with 6 threads
+        // and 64.85 s with 10. Use two threads per budget GiB as a ceiling.
+        // Follow scan's wide x86 SMT policy (half the sibling threads).
+        let cpu_limit = if cfg!(target_arch = "x86_64") && self.cores >= 8 {
+            self.logical.min(self.cores.saturating_add(self.cores / 2))
+        } else {
+            self.logical
+        };
+        cpu_limit.min(self.budget_gib.saturating_mul(2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fremont_under_the_six_gib_service_limit() {
+        let host = Hardware::new(Some(6), Some(12), 6 * GIB, None);
+        assert_eq!(host.rayon_threads(), 10);
+        assert_eq!(host.worker_slots().get(), 4);
+        assert_eq!(host.server_slots().get(), 4);
+        assert_eq!(host.worker_claim_limit(), Some(16 << 20));
+    }
+
+    #[test]
+    fn roomy_worker_overlaps_io_while_server_limits_contention() {
+        let host = Hardware::new(Some(16), Some(32), 32 * GIB, Some(0));
+        assert_eq!(host.worker_slots().get(), 48);
+        assert_eq!(host.server_slots().get(), 16);
+        assert_eq!(host.worker_claim_limit(), None);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(host.rayon_threads(), 24);
+    }
+
+    #[test]
+    fn cpu_quota_bounds_a_larger_host() {
+        let host = Hardware::new(Some(32), Some(2), 64 * GIB, None);
+        assert_eq!(host.rayon_threads(), 2);
+        assert_eq!(host.worker_slots().get(), 6);
+        assert_eq!(host.server_slots().get(), 2);
+    }
+
+    #[test]
+    fn explicit_memory_budget_can_only_reduce_detected_capacity() {
+        let host = Hardware::new(Some(16), Some(32), 128 * GIB, Some(5));
+        assert_eq!(host.rayon_threads(), 10);
+        assert_eq!(host.worker_slots().get(), 4);
+        assert_eq!(host.server_slots().get(), 4);
+        for rss in [Some(-1), Some(128)] {
+            let tiny = Hardware::new(None, Some(1), GIB / 2, rss);
+            assert_eq!(tiny.rayon_threads(), 1);
+            assert_eq!(tiny.worker_slots().get(), 1);
+            assert_eq!(tiny.server_slots().get(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_topology_still_yields_a_usable_pool() {
+        let host = Hardware::new(None, None, 16 * GIB, None);
+        assert_eq!(host.rayon_threads(), 4);
+        assert_eq!(host.worker_slots().get(), 6);
+        assert_eq!(host.server_slots().get(), 2);
+    }
+}

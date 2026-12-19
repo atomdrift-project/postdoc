@@ -167,6 +167,9 @@ fn worker_command(
         .arg(slots.to_string())
         .arg("--nice")
         .arg("19");
+    if crate::tuning::AUTO_RAYON.load(std::sync::atomic::Ordering::Relaxed) {
+        cmd.env_remove("CLEAVE_RAYON_THREADS");
+    }
     // Tune heavy background analysis independently of foreground requests.
     // Keep the child's download slots separate from this analysis gate.
     if let Some(concurrency) = cleave_concurrency {

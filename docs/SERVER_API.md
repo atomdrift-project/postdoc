@@ -16,7 +16,7 @@ The defaults are deliberate. Override them only when you have a reason.
 | Flag             | Default            | Meaning                                                    |
 | ---------------- | ------------------ | ---------------------------------------------------------- |
 | `--bind`         | `127.0.0.1:49999`  | Listen address.                                            |
-| `--workers`      | three per physical core | Hard cap on concurrent analyses. Excess requests get 429. |
+| `--workers`      | auto | One slot per physical core, capped at one per whole GiB of budget after reserving 1 GiB, with at least one slot. Excess requests get 429. |
 | `--max-size-mb`  | `8192`             | Per-request upload limit.                                  |
 | `--max-rss-gb`   | `0` (auto)         | RSS ceiling. `0` resolves 85 % of RAM, or of the cgroup limit when lower. `-1` disables. |
 | `--allow-cidr`   | none               | Extra CIDR networks allowed beyond loopback.               |
@@ -33,7 +33,7 @@ Environment variables read at startup:
 | `CLEAVE_TRAITS_DIR`    | Traits directory. Its rules serve whatever the feed; with no `--feed`, the feed is `auto`. |
 | `SCAN_FEED`            | Rule feed, as `--feed`: `zero-day` (the default), `supporter`, `oss` or `auto`. |
 | `SCAN_TOKEN`           | Atomdrift sign-in for a paid feed, in place of the saved `isotope13-api.json`. |
-| `CLEAVE_RAYON_THREADS` | Override the global analysis pool's width. Default is atomscan's: physical cores, plus half again on a wide x86 SMT host (all logical CPUs below 8 cores). |
+| `CLEAVE_RAYON_THREADS` | Override the analysis pool width. Automatic sizing uses the same CPU and memory limits as [workers](WORKERS.md). |
 | `SCAN_MODELS_REPO`   | Model repository URL.                                        |
 
 The variables that size pools and the LLM are under

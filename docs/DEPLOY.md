@@ -74,7 +74,7 @@ omitted setting keeps the binary's default.
 | `SCANNERS` | `none` | Third-party scanners to install and run. |
 | `BIND` | `127.0.0.1:49999` | Server listen address. |
 | `ALLOW_CIDR` | | Networks beyond loopback that may reach the server. |
-| `WORKERS` | 3 per physical core | Concurrent analysis slots. |
+| `WORKERS` | auto | Hardware-sized slots for [worker throughput](WORKERS.md) or [server latency](SERVER_API.md). |
 | `IDLE` | half the request slots | A server's idle-worker slots. `IDLE=0` disables background claims. |
 | `DATA_DIR` | | A worker's local sample tree, read in place of downloading. |
 | `MAX_RSS_GB` | auto | postdoc's own memory ceiling. `-1` disables it. See [Memory](#memory). |

@@ -734,34 +734,6 @@ fn sha256_file(path: &Path) -> Result<[u8; 32]> {
 // in a CLI's `main` so a second one cannot drift from the first.
 // ---------------------------------------------------------------------------
 
-/// Default slot count: three times the physical cores.
-///
-/// A slot spends most of its life waiting, not computing: the hopper
-/// claim/prefetch round trips, the dependency fetch, and the LLM second
-/// opinion are all network. Measured on the 16-core production worker
-/// (2026-09-03): with 16 slots the pool never exceeded ~5 busy cores however
-/// the cleave gate was sized, because every slot was parked in one of those
-/// waits; 32 slots reached 5, 48 reached 9. Memory is bounded separately by
-/// `admission::MemoryAdmission`, so extra slots cost only their prefetched
-/// payload, and that buffer has its own budget.
-#[must_use]
-pub(crate) fn default_workers() -> NonZeroUsize {
-    if let Some(cores) = cleave::memory_tracker::physical_cpu_count() {
-        return NonZeroUsize::new(std::cmp::max(2, cores.saturating_mul(3)))
-            .unwrap_or(NonZeroUsize::MIN);
-    }
-    let cores = cleave::memory_tracker::cpu_count().unwrap_or_else(|| {
-        tracing::warn!(
-            fallback = 4,
-            "CPU count detection failed; defaulting worker basis to 4 cores",
-        );
-        4
-    });
-    // Logical count only: half of it approximates the physical cores, so the
-    // same three-per-core default is 1.5x the logical count.
-    NonZeroUsize::new(std::cmp::max(2, cores.saturating_mul(3) / 2)).unwrap_or(NonZeroUsize::MIN)
-}
-
 /// This host's name, or `"unknown"` when it cannot be read.
 #[must_use]
 pub(crate) fn default_worker_name() -> String {
@@ -787,8 +759,10 @@ pub(crate) struct Startup {
     pub(crate) hopper_url: String,
     /// Worker name. `None` takes the hostname.
     pub(crate) name: Option<String>,
-    /// Concurrent analysis slots. `None` takes [`default_workers`].
-    pub(crate) workers: Option<NonZeroUsize>,
+    /// Concurrent analysis slots after hardware sizing or an explicit override.
+    pub(crate) workers: NonZeroUsize,
+    /// Hardware-based default for the maximum advertised job size.
+    pub(crate) claim_limit: Option<u64>,
     /// `--max-rss-gb`, resolved here against this host's (cgroup-aware) memory.
     pub(crate) max_rss: MaxRssPolicy,
     /// Nice value for the process; 0 leaves it unchanged.
@@ -821,9 +795,9 @@ impl Startup {
     pub(crate) fn resolve(self) -> Result<WorkerConfig> {
         // Before the refresh and validation, which take minutes: a typo in a
         // deploy file should fail the start at once.
-        let tuning = WorkerTuning::from_env()?;
+        let tuning = WorkerTuning::from_env(self.claim_limit)?;
         let name = self.name.unwrap_or_else(default_worker_name);
-        let workers = self.workers.unwrap_or_else(default_workers);
+        let workers = self.workers;
         let max_rss = crate::memory::worker_ceiling(self.max_rss);
         scan::memory::log_max_rss_resolution(
             "worker",
@@ -1071,6 +1045,9 @@ impl std::str::FromStr for DispatchOrder {
 /// worker runs. `Default` is what an unset environment gives.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerTuning {
+    /// Largest input to request from hopper. Larger jobs stay in the queue
+    /// for other workers. This is independent of the download safety limit.
+    pub(crate) max_claim_bytes: u64,
     /// `SCAN_CLEAVE_CONCURRENCY`: whale-gate permits; `None` or 0 sizes from
     /// the pool (see `cleave_concurrency_from`).
     pub(crate) cleave_concurrency: Option<usize>,
@@ -1153,6 +1130,7 @@ pub(crate) struct WorkerTuning {
 impl Default for WorkerTuning {
     fn default() -> Self {
         Self {
+            max_claim_bytes: MAX_JOB_BYTES,
             cleave_concurrency: None,
             small_job_bytes: MIB,
             small_lane: None,
@@ -1183,7 +1161,7 @@ impl WorkerTuning {
     ///
     /// Returns an error naming the first variable that is set but does not
     /// parse, or `SCAN_PREFETCH_DEPTH` below 1.
-    pub(crate) fn from_env() -> Result<Self> {
+    pub(crate) fn from_env(claim_limit: Option<u64>) -> Result<Self> {
         let defaults = Self::default();
         let secs = |name: &str| -> Result<Option<Duration>> {
             Ok(env_var::<u64>(name)?.map(Duration::from_secs))
@@ -1209,6 +1187,10 @@ impl WorkerTuning {
             anyhow::bail!("SCAN_PREFETCH_DEPTH={depth}: must be at least 1");
         }
         Ok(Self {
+            max_claim_bytes: env_var::<NonZeroU64>("SCAN_MAX_CLAIM_MB")?
+                .map_or(claim_limit.unwrap_or(MAX_JOB_BYTES), |mb| {
+                    mb.get().saturating_mul(MIB).min(MAX_JOB_BYTES)
+                }),
             cleave_concurrency: env_var("SCAN_CLEAVE_CONCURRENCY")?,
             small_job_bytes: env_var::<u64>("SCAN_SMALL_JOB_MB")?
                 .map_or(defaults.small_job_bytes, |mb| mb.saturating_mul(MIB)),
@@ -2542,7 +2524,7 @@ impl Drop for Held {
 /// the 1 GiB it always had. An explicit `SCAN_STAGED_BUFFER_MB` can lower the
 /// budget on a memory-constrained worker without changing its download count.
 fn staged_buffer_bytes() -> usize {
-    let total = cleave::memory_tracker::total_memory().unwrap_or(16 * GIB);
+    let total = crate::memory::worker_memory_basis().bytes;
     let default = (total / 16).clamp(512 * MIB, 8 * GIB);
     let requested = std::env::var("SCAN_STAGED_BUFFER_MB")
         .ok()
@@ -3710,7 +3692,9 @@ async fn prefetch_loop(shared: Arc<WorkerShared>, tx: mpsc::UnboundedSender<Pref
         // Cap a single response to `slots`; the shared download gate also
         // bounds active requests across overlapping claim bursts.
         let count = room.min(shared.slots);
-        let form = shared.hopper.poll_form(count, shared.slots);
+        let form = shared
+            .hopper
+            .poll_form(count, shared.slots, shared.tuning.max_claim_bytes);
         // Stamp the poll so the heartbeat can report poll age and want/claim.
         shared
             .poll_state
@@ -3740,7 +3724,7 @@ async fn prefetch_loop(shared: Arc<WorkerShared>, tx: mpsc::UnboundedSender<Pref
                         worker = %shared.hopper.worker,
                         slots = shared.slots,
                         wanted = count,
-                        max_bytes = MAX_JOB_BYTES,
+                        max_bytes = shared.tuning.max_claim_bytes,
                         tools = %shared.hopper.tools,
                         traits = cleave::traits_repo::version()
                             .map(|t| t.chars().take(5).collect::<String>()),
@@ -5155,12 +5139,12 @@ impl Hopper {
 
     /// The `/v1/work/next` form for a claim of `count` jobs. `max_bytes` keeps
     /// hopper from handing out files no worker here would analyze.
-    fn poll_form(&self, count: usize, slots: usize) -> String {
+    fn poll_form(&self, count: usize, slots: usize, max_claim_bytes: u64) -> String {
         form_urlencoded::Serializer::new(String::new())
             .extend_pairs([
                 ("count", count.to_string()),
                 ("slots", slots.to_string()),
-                ("max_bytes", MAX_JOB_BYTES.to_string()),
+                ("max_bytes", max_claim_bytes.to_string()),
             ])
             .extend_pairs(self.identity())
             .finish()
@@ -8234,7 +8218,7 @@ mod tests {
     #[test]
     fn identity_says_whether_the_worker_runs_an_llm() {
         let llm = |hopper: &Hopper| {
-            let form = hopper.poll_form(1, 1);
+            let form = hopper.poll_form(1, 1, MAX_JOB_BYTES);
             form_urlencoded::parse(form.as_bytes())
                 .find(|(k, _)| k == "llm")
                 .map(|(_, v)| v.into_owned())
@@ -8254,7 +8238,11 @@ mod tests {
     #[test]
     fn poll_and_heartbeat_forms_carry_the_routing_signals() {
         let hopper = test_hopper("http://hopper.test");
-        let poll = hopper.poll_form(3, 8);
+        let poll = hopper.poll_form(3, 8, 16 * MIB);
+        assert!(
+            form_urlencoded::parse(poll.as_bytes())
+                .any(|(k, v)| k == "max_bytes" && v == "16777216")
+        );
         let keys: HashSet<String> = form_urlencoded::parse(poll.as_bytes())
             .map(|(k, _)| k.into_owned())
             .collect();

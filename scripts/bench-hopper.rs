@@ -20,7 +20,8 @@
 //!   the worker's local-file and download integrity checks pass); an empty
 //!   `jobs` list once every file has been handed out. Stop the worker once
 //!   every result has been received.
-//! - `GET /data/{url-encoded path}` → file bytes, streamed from disk.
+//! - `GET /v1/files/{sha256}` or legacy `GET /data/{url-encoded path}` →
+//!   file bytes, streamed from disk.
 //! - `POST /v1/work/result` → tallied (and optionally dumped for parity diffing).
 //!
 //! It is also the benchmark's *measurement point*: it stamps each job at claim
@@ -228,6 +229,7 @@ struct Timings {
 #[derive(Debug)]
 struct BenchHopper {
     jobs: Vec<Job>,
+    largest_bytes: u64,
     by_path: HashMap<String, PathBuf>,
     /// sha256 → job indices (a dataset may contain duplicate content; each
     /// result is attributed to the first unresolved index for its sha).
@@ -315,6 +317,7 @@ impl BenchHopper {
         });
 
         Ok(Self {
+            largest_bytes: jobs.iter().map(|job| job.size_bytes).max().unwrap_or(0),
             jobs,
             by_path,
             by_sha,
@@ -363,7 +366,7 @@ impl BenchHopper {
         let (method, target, body) = read_request(&mut stream)?;
         if method == "POST" && target == "/v1/work/next" {
             self.serve_next(&mut stream, &body)
-        } else if method == "GET" && target.starts_with("/data/") {
+        } else if method == "GET" {
             self.serve_data(&mut stream, &target)
         } else if method == "POST" && target == "/v1/work/result" {
             self.serve_result(&mut stream, &body)
@@ -376,7 +379,19 @@ impl BenchHopper {
     }
 
     fn serve_next(&self, stream: &mut TcpStream, form: &[u8]) -> io::Result<()> {
-        let count = form_param(&String::from_utf8_lossy(form), "count")
+        // A benchmark must finish the full manifest for parity. Fail before
+        // dispatch if this worker would leave inputs to another machine.
+        let form = String::from_utf8_lossy(form);
+        if let Some(limit) = form_param(&form, "max_bytes").and_then(|v| v.parse::<u64>().ok())
+            && self.largest_bytes > limit
+        {
+            eprintln!(
+                "dataset exceeds max_bytes={limit}, largest file is {}",
+                self.largest_bytes
+            );
+            return respond_head(stream, "400 Bad Request", 0);
+        }
+        let count = form_param(&form, "count")
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
         let start = self.cursor.fetch_add(count, Ordering::SeqCst);
@@ -412,20 +427,23 @@ impl BenchHopper {
     }
 
     fn serve_data(&self, stream: &mut TcpStream, target: &str) -> io::Result<()> {
-        // Strip "/data/" and any query, then percent-decode each path segment
-        // (the worker percent-encodes segments and joins with '/').
-        let raw = target
-            .strip_prefix("/data/")
-            .unwrap_or(target)
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default();
-        let rel = raw
-            .split('/')
-            .map(percent_decode)
-            .collect::<Vec<_>>()
-            .join("/");
-        let Some(abs) = self.by_path.get(&rel) else {
+        let path = target.split(['?', '#']).next().unwrap_or_default();
+        let abs = if let Some(sha) = path.strip_prefix("/v1/files/") {
+            self.by_sha
+                .get(sha)
+                .and_then(|indices| indices.first())
+                .and_then(|&index| self.by_path.get(&self.jobs[index].path))
+        } else if let Some(raw) = path.strip_prefix("/data/") {
+            let rel = raw
+                .split('/')
+                .map(percent_decode)
+                .collect::<Vec<_>>()
+                .join("/");
+            self.by_path.get(&rel)
+        } else {
+            None
+        };
+        let Some(abs) = abs else {
             return respond_head(stream, "404 Not Found", 0);
         };
         let file = File::open(abs)?;
@@ -914,7 +932,11 @@ mod tests {
         let handle = hopper.serve(0).unwrap();
         let port = handle.port;
 
-        // First /v1/work/next hands out both jobs (deterministic, sorted by path).
+        // A rejected manifest must leave the cursor untouched for the next poll.
+        let (status, _) = post(port, "/v1/work/next", b"count=10&max_bytes=6");
+        assert!(status.contains("400"), "status: {status}");
+
+        // First eligible poll hands out both jobs (deterministic, sorted by path).
         let (status, body) = post(port, "/v1/work/next", b"count=10");
         assert!(status.contains("200"), "status: {status}");
         let body = String::from_utf8(body).unwrap();
@@ -929,6 +951,12 @@ mod tests {
         let (status, body) = post(port, "/v1/work/next", b"count=10");
         assert!(status.contains("200"), "status: {status}");
         assert_eq!(body, br#"{"jobs":[]}"#);
+
+        let sha = &handle.server.jobs[0].sha256;
+        let (status, bytes) = get(port, &format!("/v1/files/{sha}"));
+        assert!(status.contains("200"), "status: {status}");
+        assert_eq!(bytes, b"hello");
+        assert!(get(port, "/v1/files/missing").0.contains("404"));
 
         // /data/ with a percent-encoded space-containing segment.
         let (status, bytes) = get(port, "/data/sub/b%20dir.txt");

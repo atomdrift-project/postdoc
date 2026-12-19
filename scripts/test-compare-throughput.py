@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check throughput acceptance against complete results and memory peaks."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -64,6 +65,23 @@ class ThroughputAcceptanceTests(unittest.TestCase):
         self.assertTrue(report["target_met"])
         self.assertTrue(report["candidate_memory_within_budget"])
         self.assertEqual(report["candidate_peak_gib"], 48)
+
+    def test_v8_compares_reports_across_different_scan_times(self):
+        # Unicode line separators inside findings are data, not NDJSON boundaries.
+        finding = json.dumps({"text": "one\u2028two"}, ensure_ascii=False)
+        digest = hashlib.sha256(finding.encode()).hexdigest()
+        for label, runs in self.paths.items():
+            for index, run in enumerate(runs):
+                path = next((run / "responses").iterdir())
+                header = {"v": 8, "scan": {"at": label, "ms": index}, "files": 2}
+                artifact = {"sha256": path.stem, "verdict": {"class": "benign"}, "report": digest}
+                member = {"sha256": "b" * 64}
+                progress = '{"state":"analyzing"}\n' * index
+                path.write_text(progress + "\n".join([json.dumps(header), json.dumps(artifact),
+                                           json.dumps(member), finding]) + "\n")
+        code, report = self.compare()
+        self.assertEqual(code, 0)
+        self.assertTrue(report["complete_content_parity"])
 
     def test_rejects_one_oversized_repeat_despite_fast_median(self):
         self.peak(2, 49)

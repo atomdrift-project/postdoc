@@ -27,6 +27,14 @@ the result every worker posts.
 The same environment variables apply as for the server:
 `CLEAVE_TRAITS_DIR`, `CLEAVE_RAYON_THREADS`, `SCAN_MODELS_REPO`.
 
+Workers with a memory budget of 5 GiB or less ask hopper for files up to
+16 MiB. Larger jobs stay queued for other machines. A fleet consisting
+only of small workers needs a machine with a higher limit to drain them.
+The default on larger machines and the absolute maximum are 16 GiB.
+Set `SCAN_MAX_CLAIM_MB` to a positive number of MiB to override the default.
+Compressed files can expand far beyond their input size. Keep a service
+memory limit in place.
+
 With `--scanners` (`POSTDOC_SCANNERS`) naming any of `clamav`,
 `malcontent` and `guarddog`, every sample is also scanned by them, and their
 findings are posted beside the verdict under `scanners`
@@ -103,13 +111,28 @@ worker keeps that priority ([DEPLOY.md](DEPLOY.md)).
   cgroup limit when that is lower. Set
   `-1` only behind an external supervisor (`MemoryMax=`, jail
   `memoryuse`, cgroup, etc.) that already enforces a hard cap.
-- **Concurrency.** `--workers` is the hard limit on simultaneous
-  analyses. There is no queue beyond hopper itself.
-- **Rayon pool.** The global analysis pool is atomscan's: physical cores
-  (plus half again on a wide x86 SMT host), 256 MB stacks, threads one
-  scheduling notch below normal. Set `CLEAVE_RAYON_THREADS` before startup to
-  override its width. Use the same pool settings in throughput benchmarks and
-  deployment.
+  On Linux, a local cgroup limit of 6 GiB or less enables accounting for
+  helpers, file cache and temporary files. Set `SCAN_ADMISSION_CGROUP=0`
+  for process RSS or `1` for cgroup usage.
+- **Concurrency.** Workers overlap fetches and analysis with up to three
+  slots per physical core. Allow two slots per whole GiB of memory budget
+  above 3 GiB, with at least one slot. Override with `--workers`.
+- **Rayon pool.** Automatic sizing uses the available logical CPUs, capped
+  at two threads per whole GiB of budget. On x86-64 hosts with at least
+  eight physical cores, the pool also caps threads at 1.5 times the core
+  count. Set `CLEAVE_RAYON_THREADS` to override its width.
+
+Sizing runs once at startup. It uses the smaller of physical RAM and the
+tightest cgroup `memory.high` or `memory.max` along the process hierarchy.
+The default budget is 85% of that capacity, rounded down to whole GiB with
+a minimum of one. A positive `--max-rss-gb` replaces the percentage for
+sizing, up to the detected capacity. With `-1`, sizing uses the full
+capacity and the admission ceiling is disabled.
+
+On a Steam Machine with six cores, twelve threads and a 6 GiB service
+limit, this gives four slots, ten analysis threads and a 5 GiB admission
+ceiling. SteamOS uses RAM for `/tmp`. Put `TMPDIR` and `SCAN_SPOOL_ROOT`
+on local disk so scratch files do not compete with the desktop for RAM.
 
 ## Operations
 

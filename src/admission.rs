@@ -302,13 +302,26 @@ pub(crate) struct MemoryAdmission {
     host_floor_bytes: u64,
 }
 
+// Fremont's 151-file run at memory.high=6 GiB peaked at 5486 MiB
+// including helpers and scratch, with zero high events. Use that accounting
+// on small, directly limited groups. Ancestors may contain unrelated apps.
+fn use_group_charge(setting: Option<&str>, limit: Option<u64>) -> bool {
+    match setting {
+        Some(value) => value == "1",
+        None => limit.is_some_and(|bytes| bytes <= 6 << 30),
+    }
+}
+
 impl MemoryAdmission {
     /// Build the gate. `ceiling_bytes` is the resolved `--max-rss-gb` (default
     /// auto = 85% of RAM); `0` disables proactive throttling so an operator who
     /// opts out, or an unsupported platform, degrades to slot-limited dispatch.
     pub(crate) fn new(ceiling_bytes: u64) -> Arc<Self> {
         let use_cgroup = cfg!(target_os = "linux")
-            && std::env::var("SCAN_ADMISSION_CGROUP").is_ok_and(|value| value == "1");
+            && use_group_charge(
+                std::env::var("SCAN_ADMISSION_CGROUP").ok().as_deref(),
+                crate::memory::cgroup_memory_diagnostics().effective_limit_bytes(),
+            );
         let used_fn = if use_cgroup {
             live_cgroup_used
         } else {
@@ -705,6 +718,15 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn group_charge_tracks_small_local_limits_and_explicit_overrides() {
+        assert!(use_group_charge(None, Some(6 * GB)));
+        assert!(!use_group_charge(None, Some(7 * GB)));
+        assert!(!use_group_charge(None, None));
+        assert!(!use_group_charge(Some("0"), Some(6 * GB)));
+        assert!(use_group_charge(Some("1"), None));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

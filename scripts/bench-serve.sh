@@ -17,7 +17,7 @@ binary=$1
 dataset=$2
 output=$3
 port=${4:-49997}
-workers=${5:-20}
+workers=${5:-}
 responses="$output/responses"
 server_log="$output/server.log"
 url="http://127.0.0.1:$port"
@@ -75,13 +75,16 @@ token_file="$output/token"
 auth="Authorization: Bearer $(cat "$token_file")"
 export auth
 
+set --
+if [ -n "$workers" ]; then
+    set -- --workers "$workers"
+fi
 started_ns=$(date +%s%N)
 RUST_LOG=${RUST_LOG:-postdoc=info,scan=info} \
     "$binary" serve \
     --bind "127.0.0.1:$port" \
     --token-file "$token_file" \
-    --workers "$workers" \
-    --max-rss-gb -1 \
+    "$@" \
     --analysis-timeout 0 \
     --no-update --mode slow \
     >"$server_log" 2>&1 &
@@ -106,6 +109,11 @@ if [ "$ready" -ne 1 ]; then
 fi
 ready_ns=$(date +%s%N)
 
+# Match client load to the server's advertised capacity.
+if [ -z "$workers" ]; then
+    workers=$(curl -fsS -H "$auth" "$url/_/stats" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["slots"])')
+fi
 export responses url
 batch_started_ns=$(date +%s%N)
 # The single-quoted program is intentionally evaluated by each child sh, where

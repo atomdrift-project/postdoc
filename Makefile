@@ -133,7 +133,7 @@ quick:
 SERVER_BENCH_PATH ?= $(HOME)/data/benchmark/realworld-small
 SERVER_BENCH_OUT ?= out/server-bench
 SERVER_BENCH_PORT ?= 49997
-SERVER_BENCH_WORKERS ?= 20
+SERVER_BENCH_WORKERS ?=
 BENCH_BINARY ?= target/release/postdoc
 BENCH_FETCH ?= all
 
@@ -151,9 +151,9 @@ server-heap-benchmark:
 # verdict fingerprint, RSS samples, and per-size-class latency/throughput.
 WORKER_BENCH_PATH ?= $(SERVER_BENCH_PATH)
 WORKER_BENCH_OUT ?= out/worker-bench
-WORKER_BENCH_WORKERS ?= 16
+WORKER_BENCH_WORKERS ?=
 WORKER_BENCH_FETCH ?= none
-WORKER_BENCH_MAX_RSS_GB ?= -1
+WORKER_BENCH_MAX_RSS_GB ?= 0
 
 .PHONY: bench-hopper worker-benchmark worker-heap-benchmark
 bench-hopper:
@@ -161,12 +161,12 @@ bench-hopper:
 
 worker-benchmark: bench-hopper
 	python3 scripts/bench-worker.py "$(WORKER_BENCH_PATH)" "$(WORKER_BENCH_OUT)" \
-	  --binary "$(BENCH_BINARY)" --workers "$(WORKER_BENCH_WORKERS)" --fetch "$(WORKER_BENCH_FETCH)" \
+	  --binary "$(BENCH_BINARY)" $(if $(WORKER_BENCH_WORKERS),--workers "$(WORKER_BENCH_WORKERS)") --fetch "$(WORKER_BENCH_FETCH)" \
 	  --max-rss-gb "$(WORKER_BENCH_MAX_RSS_GB)"
 
 worker-heap-benchmark: bench-hopper
 	python3 scripts/bench-worker.py "$(WORKER_BENCH_PATH)" "$(WORKER_BENCH_OUT)" \
-	  --binary "$(BENCH_BINARY)" --workers "$(WORKER_BENCH_WORKERS)" --fetch "$(WORKER_BENCH_FETCH)" \
+	  --binary "$(BENCH_BINARY)" $(if $(WORKER_BENCH_WORKERS),--workers "$(WORKER_BENCH_WORKERS)") --fetch "$(WORKER_BENCH_FETCH)" \
 	  --max-rss-gb "$(WORKER_BENCH_MAX_RSS_GB)" --heap
 
 install: release
