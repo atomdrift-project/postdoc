@@ -98,6 +98,14 @@ mod tests {
 
     #[test]
     fn fremont_under_the_six_gib_service_limit() {
+        // SteamOS, 2026-12-19. The automatic replay finished 151 jobs
+        // (148 unique inputs) in 178.88 s with 5557 MiB peak group usage,
+        // 5408 MiB minimum host availability and no memory.high events.
+        // All root verdicts matched the manually sized 179.67 s run.
+        // Detailed reports varied on 16 roots, including one different
+        // benign member of a 256-record archive. No full parity claim.
+        // With these settings, p95 across 36 uploads was 3.21 s serial
+        // and 10.25 s at four clients. The old defaults gave 3.18/10.60 s.
         let host = Hardware::new(Some(6), Some(12), 6 * GIB, None);
         assert_eq!(host.rayon_threads(), 10);
         assert_eq!(host.worker_slots().get(), 4);
@@ -106,7 +114,23 @@ mod tests {
     }
 
     #[test]
+    fn constrained_claims_follow_the_rounded_budget() {
+        // The 160-job replay stalled with large inputs on Fremont.
+        // Five GiB is the measured admission budget. Releasing the cap
+        // at six is a policy boundary, unmeasured on larger hosts.
+        let below = Hardware::new(Some(6), Some(12), 7 * GIB, None);
+        assert_eq!(below.worker_claim_limit(), Some(16 << 20));
+        let above = Hardware::new(Some(6), Some(12), 8 * GIB, None);
+        assert_eq!(above.worker_claim_limit(), None);
+        assert_eq!(above.worker_slots().get(), 6);
+        assert_eq!(above.server_slots().get(), 5);
+        assert_eq!(above.rayon_threads(), 12);
+    }
+
+    #[test]
     fn roomy_worker_overlaps_io_while_server_limits_contention() {
+        // On the 16-core production worker 48 slots kept about nine cores
+        // busy vs five at 32 slots. The server cap here is an extrapolation.
         let host = Hardware::new(Some(16), Some(32), 32 * GIB, Some(0));
         assert_eq!(host.worker_slots().get(), 48);
         assert_eq!(host.server_slots().get(), 16);
