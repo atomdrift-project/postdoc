@@ -240,9 +240,9 @@ omits `--scanners` runs none.
 - The signature databases are fetched before clamd starts. clamd will not
   start without them, and loading them can take minutes.
 - `StreamMaxLength`, `MaxFileSize` and `MaxScanSize` are raised to 1024M
-  (`CLAMD_MAX`), postdoc's own body limit. Packages ship 25-100M, past
-  which clamd refuses the stream and the artifact goes unscanned. clamd is
-  restarted when this changes them.
+  (`CLAMD_MAX`). Packages ship 25-100M. Past the limit clamd refuses the
+  stream and the artifact goes unscanned by it, though postdoc accepts
+  uploads up to 8 GiB. clamd is restarted when this changes them.
 - The deploy waits until clamd answers `PING`, not merely until its socket
   exists: systemd may hold the socket while clamd loads its databases.
 - Homebrew schedules no signature updates on macOS. Run `freshclam` from

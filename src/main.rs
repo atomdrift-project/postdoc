@@ -264,7 +264,7 @@ enum Command {
         bind: SocketAddr,
 
         /// Largest request body accepted, in megabytes.
-        #[arg(long, default_value = "1024")]
+        #[arg(long, default_value = "8192")]
         max_size_mb: usize,
 
         /// Comma-separated CIDRs allowed to reach non-loopback routes.
@@ -891,7 +891,7 @@ mod tests {
         };
 
         assert_eq!(bind.to_string(), "127.0.0.1:49999");
-        assert_eq!(max_size_mb, 1024);
+        assert_eq!(max_size_mb, 8192);
         assert!(
             cli.daemon.max_rss_gb.is_none(),
             "unset means postdoc resolves its own ceiling"

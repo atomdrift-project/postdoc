@@ -32,9 +32,9 @@ CLAMAV_DB_DIRS="/var/lib/clamav /var/db/clamav"
 # freshclam to fetch them.
 CLAMD_WAIT=${CLAMD_WAIT:-600}
 FRESHCLAM_WAIT=${FRESHCLAM_WAIT:-600}
-# The largest artifact clamd scans: postdoc's own body limit (--max-size-mb,
-# 1024 by default). Packaged limits are 25-100M, past which clamd refuses
-# the stream and the artifact goes unscanned.
+# The largest artifact clamd scans. Lower than postdoc's own body limit
+# (--max-size-mb, 8192 by default): a larger artifact goes unscanned by clamd.
+# Packaged limits are 25-100M, past which clamd refuses the stream.
 CLAMD_MAX=${CLAMD_MAX:-1024M}
 CLAMD_LIMITS="StreamMaxLength MaxFileSize MaxScanSize"
 
