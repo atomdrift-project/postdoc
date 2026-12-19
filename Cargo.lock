@@ -284,7 +284,7 @@ dependencies = [
 [[package]]
 name = "atomdrift-scan"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/scan.git#1891c9df00f28cc17c3859d50dadc0243576b0dd"
+source = "git+https://github.com/atomdrift-project/scan.git#bd3f14a2400b9ceafc72376577c4b5aecc0c4969"
 dependencies = [
  "anyhow",
  "axum",
@@ -2592,7 +2592,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 [[package]]
 name = "isomer"
 version = "0.6.0"
-source = "git+https://github.com/atomdrift-project/isomer.git#1fd58d19c23abd3d938ec11cfb0e4647fd508d87"
+source = "git+https://github.com/atomdrift-project/isomer.git#ebea03d1dd135fa18465ab6b010e291724d19155"
 dependencies = [
  "anyhow",
  "atomdrift-scan",
