@@ -59,7 +59,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/release/postdoc"))
     parser.add_argument("--hopper", type=Path, default=Path("target/release/postdoc-bench-hopper"))
-    parser.add_argument("--workers", type=int, help="override automatic worker slot count")
+    parser.add_argument("--workers", type=int,
+                        help="override concurrent slots; default: worker host autotuning")
     parser.add_argument("--fetch", default="none", choices=["none", "all"])
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--max-rss-gb", type=int, default=0,

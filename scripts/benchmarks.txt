@@ -20,6 +20,10 @@ from scan's benchmark, with no --data-dir shortcut, so staging allocations are
 measured. It does not run an LLM. WORKER_BENCH_FETCH=all enables dependency
 fetching and can contact external registries; the default, none, isolates the
 top-level workload. Both runs must use the same fetch policy and worker count.
+Worker concurrency defaults to the runtime's host autotuning (three slots per
+physical core). Set WORKER_BENCH_WORKERS or --workers only for an explicit
+override; config.json records null when the runtime chooses the slot count,
+and worker.log records the resolved slots and analysis pool size.
 
 Each output directory must be new. It contains the input SHA-256 manifest,
 binary hash and configuration, complete responses, verdict fingerprint,

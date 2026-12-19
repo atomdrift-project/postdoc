@@ -246,6 +246,7 @@ struct BenchHopper {
     /// Summary JSON destination, rewritten after every result post so the file
     /// is always current no matter when the harness stops this process.
     summary: Option<PathBuf>,
+    summary_write: Mutex<()>,
 }
 
 /// A running hopper. Dropping it leaves the accept thread running (detached) —
@@ -328,6 +329,7 @@ impl BenchHopper {
             dump,
             dump_bodies,
             summary,
+            summary_write: Mutex::new(()),
         })
     }
 
@@ -446,6 +448,10 @@ impl BenchHopper {
         let Some(abs) = abs else {
             return respond_head(stream, "404 Not Found", 0);
         };
+        Self::serve_file(stream, abs)
+    }
+
+    fn serve_file(stream: &mut TcpStream, abs: &Path) -> io::Result<()> {
         let file = File::open(abs)?;
         let len = file.metadata()?.len();
         respond_head(stream, "200 OK", len)?;
@@ -470,10 +476,16 @@ impl BenchHopper {
         }
         self.record_result(&sha);
         if let Some(path) = &self.summary {
+            let _guard = self
+                .summary_write
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             // Rewrite the whole summary after every result: O(n log n) over a
             // few thousand jobs is nothing next to a multi-second analysis, and
             // it guarantees the file is complete whenever the harness reads it.
-            let _ = std::fs::write(path, self.summary_json());
+            let temporary = path.with_extension("json.tmp");
+            std::fs::write(&temporary, self.summary_json())?;
+            std::fs::rename(&temporary, path)?;
         }
         respond_body(stream, "200 OK", b"{}")
     }
@@ -962,6 +974,15 @@ mod tests {
         let (status, bytes) = get(port, "/data/sub/b%20dir.txt");
         assert!(status.contains("200"), "status: {status}");
         assert_eq!(bytes, b"world!!");
+
+        let (status, bytes) = get(
+            port,
+            "/v1/files/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        );
+        assert!(status.contains("200"), "status: {status}");
+        assert_eq!(bytes, b"hello");
+        let (status, _) = get(port, "/v1/files/unknown");
+        assert!(status.contains("404"), "status: {status}");
     }
 
     #[test]
