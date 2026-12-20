@@ -126,21 +126,34 @@ worker keeps that priority ([DEPLOY.md](DEPLOY.md)).
   count. Wide workers adjust this width as described below.
 - **Wide workers.** When at least 32 physical cores are available and the
   sizing above allows at least 48 threads and one per core, the worker
-  sizes Rayon at half the physical cores. Blocking threads handle
-  top-level work, with up to three large analyses per four cores. On
-  a 64-core host this allows 48 large and 32 small analyses alongside
-  192 download and posting slots. It also defaults to 2 GiB of staged
-  inputs, 128 MiB archive member windows, 4 MiB of regex scratch per
-  logical CPU and one inner parallel owner per eight Rayon threads.
-  Explicit `CLEAVE_RAYON_THREADS`, `SCAN_CLEAVE_CONCURRENCY`,
-  `SCAN_SMALL_LANE`, `SCAN_STAGED_BUFFER_MB`, `CLEAVE_MEMBER_WINDOW_MB`,
-  `CLEAVE_REGEX_SCRATCH_MB` and `CLEAVE_INNER_PARALLEL_OWNERS` take
-  precedence over their respective defaults.
-- **Large queue inputs.** On hosts with at least 32 physical cores and
-  16 Rayon threads, jobs of 1 GiB or more share one extra analysis pool.
+  sizes Rayon at half the physical cores. One analysis per eight pool
+  threads can start nested parallel work. The large analysis limit is the
+  pool width plus the number of these analyses. Jobs up to 4 MiB have a
+  separate limit of one per four physical cores. Round each division up.
+  For example, a 64-core host gets 32 Rayon threads, up to 36 large and
+  16 small analyses, and 192 download and posting slots if memory allows.
+  Defaults include 512 MiB of staged inputs, 48 MiB member windows and
+  4 MiB of regex scratch per logical CPU. On Linux these workers spool
+  downloads over 16 MiB to disk. Explicit `CLEAVE_RAYON_THREADS`,
+  `SCAN_CLEAVE_CONCURRENCY`, `SCAN_SMALL_LANE`, `SCAN_SMALL_JOB_MB`,
+  `SCAN_STAGED_BUFFER_MB`, `SCAN_SPOOL_THRESHOLD_MB`,
+  `CLEAVE_MEMBER_WINDOW_MB`, `CLEAVE_REGEX_SCRATCH_MB` and
+  `CLEAVE_INNER_PARALLEL_OWNERS` take precedence over their respective
+  defaults.
+- **Large queue inputs.** With at least 32 large analysis permits, the
+  worker reserves one of them for inputs of 1 GiB or more. Such jobs
+  can also use the ordinary permits. On hosts with at least 32 physical
+  cores and 16 Rayon threads, these jobs share one extra analysis pool.
   Its width is a quarter of the physical cores, capped at 16. The normal
-  admission and slot limits still apply. See the
-  [worker experiments](../EXPERIMENTS.md) for timings and peak memory.
+  admission and slot limits still apply.
+- **Linux downloads.** Where the spool filesystem supports `O_TMPFILE`,
+  the worker writes spooled downloads of at least 512 bytes to private
+  temporary files. GGUF models keep using named files for sparse reads.
+  The worker maps each completed private download read-only, passes the
+  original job name to analysis and periodically releases resident pages.
+  Linux can reuse file cache for later reads. Other files, platforms and
+  unsupported filesystems use named spools. See the
+  [worker experiments](../EXPERIMENTS.md) for results.
 
 Sizing runs once at startup. It uses the smaller of physical RAM and the
 tightest cgroup `memory.high` or `memory.max` along the process hierarchy.

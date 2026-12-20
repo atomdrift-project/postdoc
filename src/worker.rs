@@ -253,14 +253,22 @@ fn tail_cap_from(slots: usize, override_value: Option<usize>) -> usize {
 #[derive(Debug)]
 struct CleaveGate {
     whale: Arc<Semaphore>,
+    reserved: Option<Arc<Semaphore>>,
     small: Arc<Semaphore>,
     small_max_bytes: u64,
 }
 
 impl CleaveGate {
     fn new(whale_slots: usize, small_slots: usize, small_max_bytes: u64) -> Self {
+        // On wide gates, keep one permit for the GiB-scale jobs that can
+        // use Scan's separate pool. Otherwise a full FIFO of ordinary jobs
+        // can leave that pool idle for minutes. Count it within the cap.
+        let reserved = (whale_slots >= 32).then(|| Arc::new(Semaphore::new(1)));
         Self {
-            whale: Arc::new(Semaphore::new(whale_slots)),
+            whale: Arc::new(Semaphore::new(
+                whale_slots - usize::from(reserved.is_some()),
+            )),
+            reserved,
             small: Arc::new(Semaphore::new(small_slots)),
             small_max_bytes,
         }
@@ -274,15 +282,21 @@ impl CleaveGate {
     /// Wait for the lane a job of `size` bytes takes. The semaphores are never
     /// closed, so this only fails if that changes.
     async fn admit(&self, size: u64) -> Result<OwnedSemaphorePermit> {
-        let lane = if self.is_small(size) {
-            &self.small
+        let permit = if self.is_small(size) {
+            Arc::clone(&self.small).acquire_owned().await
+        } else if size >= GIB
+            && let Some(reserved) = &self.reserved
+        {
+            // A queue of only large inputs can still use the entire gate.
+            tokio::select! {
+                biased;
+                result = Arc::clone(reserved).acquire_owned() => result,
+                result = Arc::clone(&self.whale).acquire_owned() => result,
+            }
         } else {
-            &self.whale
+            Arc::clone(&self.whale).acquire_owned().await
         };
-        Arc::clone(lane)
-            .acquire_owned()
-            .await
-            .context("cleave analysis gate closed")
+        permit.context("cleave analysis gate closed")
     }
 }
 
@@ -1729,26 +1743,39 @@ impl std::fmt::Display for PrefetchError {
 
 #[derive(Debug)]
 enum SpoolFile {
-    Named(tempfile::TempPath),
+    Named {
+        path: tempfile::TempPath,
+        _reservation: SpoolReservation,
+    },
     #[cfg(target_os = "linux")]
     Mapped(bytes::Bytes),
 }
 
-#[cfg(target_os = "linux")]
 mod snapshot;
+
+#[cfg(test)]
+impl SpoolFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Named { path, .. } => path,
+            #[cfg(target_os = "linux")]
+            Self::Mapped(_) => panic!("expected a named spool"),
+        }
+    }
+}
 
 /// A payload streamed to disk. Dropping it deletes the spool file and releases
 /// its reservation from the spool budget.
+#[derive(Debug)]
 struct SpooledPayload {
-    /// Deletes the file on drop. Declared before `_reservation` so the file is gone
-    /// before the budget reopens.
     file: SpoolFile,
+    head: Vec<u8>,
     size: u64,
-    _reservation: SpoolReservation,
 }
 
 /// Own the reservation across download awaits as well as analysis. Cancelling
 /// an in-progress download must release its budget just like an ordinary error.
+#[derive(Debug)]
 struct SpoolReservation {
     size: u64,
     spool: Arc<SpoolState>,
@@ -1801,9 +1828,8 @@ impl Drop for SpoolReservation {
 }
 
 /// Disk spool for payloads too large to stage in the RAM buffer. Files between
-/// `mem_threshold_bytes` and [`MAX_JOB_BYTES`] are streamed here and analyzed
-/// via the file-path route (cleave memory-maps large files), so a 16 GiB sample
-/// never has to fit in RAM.
+/// `mem_threshold_bytes` and [`MAX_JOB_BYTES`] are streamed here. The disk
+/// reservation lasts until the path or the last mapped byte owner drops.
 #[derive(Debug)]
 struct SpoolState {
     dir: PathBuf,
@@ -4002,7 +4028,7 @@ async fn fetch_payload(
     job: &ClaimJob,
 ) -> Result<PrefetchData> {
     let size = job.size().unwrap_or(0);
-    if size <= spool.mem_threshold_bytes as u64 {
+    let reserve = if size <= spool.mem_threshold_bytes as u64 {
         // The claimed size selects this route, but it is untrusted: hopper
         // may send a negative/unknown or understated size (see
         // `ClaimJob::size`). Cap the actual body at the memory threshold;
@@ -4019,31 +4045,19 @@ async fn fetch_payload(
         {
             Ok(bytes) => return Ok(PrefetchData::Memory(bytes)),
             Err(e) if e.to_string().contains(DOWNLOAD_LIMIT_EXCEEDED) => {
-                let reserve = size.max(spool.mem_threshold_bytes as u64 + 1);
-                let mut reservation = SpoolReservation::new(spool, reserve)
-                    .with_context(|| format!("cannot spool oversize payload for {}", job.sha256))?;
-                let path = hopper
-                    .download_to_spool(&mut reservation, &job.sha256, &job.path)
-                    .await?;
-                return Ok(PrefetchData::Spooled(SpooledPayload {
-                    file: path,
-                    size: reserve,
-                    _reservation: reservation,
-                }));
+                spool.mem_threshold_bytes as u64 + 1
             }
             Err(e) => return Err(e),
         }
-    }
-    let mut reservation = SpoolReservation::new(spool, size)
-        .with_context(|| format!("cannot spool {size}-byte payload for {}", job.sha256))?;
-    let path = hopper
-        .download_to_spool(&mut reservation, &job.sha256, &job.path)
-        .await?;
-    Ok(PrefetchData::Spooled(SpooledPayload {
-        file: path,
-        size,
-        _reservation: reservation,
-    }))
+    } else {
+        size
+    };
+    let reservation = SpoolReservation::new(spool, reserve)
+        .with_context(|| format!("cannot spool {reserve}-byte payload for {}", job.sha256))?;
+    hopper
+        .download_to_spool(reservation, &job.sha256, &job.path)
+        .await
+        .map(PrefetchData::Spooled)
 }
 
 /// Why a job produced no verdict. `Display` is the text posted to hopper,
@@ -4281,10 +4295,9 @@ async fn run_job(
                 drop(cleave_permit);
                 drop(admission);
             }));
-            // Spooled payloads take the same file-path route as local files.
-            // The payload drops when this returns, deleting the spool file. The
-            // worker posts dependencies to hopper too, so it always captures
-            // them.
+            // Private snapshots share the in-memory path and original name.
+            // Named spools use the same file reader as local files.
+            // Always capture dependencies for the upload to hopper.
             let analysis = scan::analysis::Analysis {
                 cancellation: Some(&cancel),
                 phase: Some(&phase),
@@ -4308,38 +4321,28 @@ async fn run_job(
             };
             // The third-party scanners read the same bytes, after scan, so
             // their opinions ride the upload and any LLM amendment of it.
-            let scanned = |mut result: scan::engine::ScanResult, input| {
+            let scanned = |mut result: scan::engine::ScanResult, input: Input<'_>| {
                 shared.scanners.run(&mut result, input);
                 result
             };
+            let scan_bytes = |bytes: bytes::Bytes, analysis| {
+                classify_bytes(bytes.clone(), analysis).map(|result| {
+                    scanned(
+                        result,
+                        Input::Bytes {
+                            bytes: &bytes,
+                            name: &label,
+                        },
+                    )
+                })
+            };
             let result = match (payload, local.as_ref()) {
-                (Some(PrefetchData::Memory(data)), _) => {
-                    let bytes = data.into_analysis();
-                    classify_bytes(bytes.clone(), analysis).map(|result| {
-                        scanned(
-                            result,
-                            Input::Bytes {
-                                bytes: &bytes,
-                                name: &label,
-                            },
-                        )
-                    })
-                }
+                (Some(PrefetchData::Memory(data)), _) => scan_bytes(data.into_analysis(), analysis),
                 (Some(PrefetchData::Spooled(spooled)), _) => match spooled.file {
-                    SpoolFile::Named(path) => classify_file(&path, analysis)
+                    SpoolFile::Named { path, _reservation } => classify_file(&path, analysis)
                         .map(|result| scanned(result, Input::Path(&path))),
                     #[cfg(target_os = "linux")]
-                    SpoolFile::Mapped(bytes) => {
-                        classify_bytes(bytes.clone(), analysis).map(|result| {
-                            scanned(
-                                result,
-                                Input::Bytes {
-                                    bytes: &bytes,
-                                    name: &label,
-                                },
-                            )
-                        })
-                    }
+                    SpoolFile::Mapped(bytes) => scan_bytes(bytes, analysis),
                 },
                 (_, Some(path)) => {
                     classify_file(path, analysis).map(|result| scanned(result, Input::Path(path)))
@@ -4491,11 +4494,7 @@ async fn sniff(payload: Option<&PrefetchData>, local: Option<&Path>) -> Option<V
         (Some(PrefetchData::Memory(bytes)), _) => {
             return Some(bytes.bytes[..bytes.bytes.len().min(n)].to_vec());
         }
-        (Some(PrefetchData::Spooled(spooled)), _) => match &spooled.file {
-            SpoolFile::Named(path) => path.to_path_buf(),
-            #[cfg(target_os = "linux")]
-            SpoolFile::Mapped(bytes) => return Some(bytes[..bytes.len().min(n)].to_vec()),
-        },
+        (Some(PrefetchData::Spooled(spooled)), _) => return Some(spooled.head.clone()),
         (_, Some(path)) => path.to_path_buf(),
         (Some(PrefetchData::Local) | None, None) => return None,
     };
@@ -5563,17 +5562,13 @@ impl Hopper {
     }
 
     /// Stream a payload to a new spool file instead of buffering it in RAM, so
-    /// a multi-GiB sample downloads with a constant memory footprint. Returns
-    /// the temp path; the file is deleted when the path drops. The caller
-    /// reserves and releases spool budget.
+    /// a multi-GiB sample downloads with a constant memory footprint.
     async fn download_to_spool(
         &self,
-        reservation: &mut SpoolReservation,
+        mut reservation: SpoolReservation,
         sha256: &str,
         path: &str,
-    ) -> Result<SpoolFile> {
-        use tokio::io::AsyncWriteExt as _;
-
+    ) -> Result<SpooledPayload> {
         // The digest becomes part of the spool filename below. `prefetch_one`
         // already rejects a malformed one, but this is the function that builds
         // the path, so it does not take that on trust — `tempfile` concatenates
@@ -5592,31 +5587,38 @@ impl Hopper {
         // Re-create the spool dir if an OS temp sweep removed it since startup;
         // otherwise every large payload fails here for the life of the process.
         spool.ensure_dir()?;
-        let first = next_chunk(&mut resp, DOWNLOAD_STALL).await?;
-        #[cfg(target_os = "linux")]
-        let private =
-            if reservation.size >= GIB && first.as_ref().is_some_and(|b| b.starts_with(b"PK")) {
-                snapshot::create(&spool.dir).ok()
-            } else {
-                None
-            };
-        #[cfg(not(target_os = "linux"))]
-        let private: Option<fs::File> = None;
-
-        let (file, temp) = if let Some(file) = private {
-            (file, None)
-        } else {
-            let temp = tempfile::Builder::new()
-                .prefix(sha256.get(..16).unwrap_or(sha256))
-                .tempfile_in(&spool.dir)
-                .with_context(|| format!("cannot create spool file in {}", spool.dir.display()))?;
-            let (file, path) = temp.into_parts();
-            (file, Some(path))
-        };
-        let mut file = tokio::fs::File::from_std(file);
+        let body_error = || format!("download body failed: path={path} sha256={sha256} url={url}");
+        // HTTP chunk boundaries must not decide how we classify the input.
+        // Cache this prefix for admission so a queued map never has to fault
+        // pages back in on an async thread.
+        let mut pending = next_chunk(&mut resp, DOWNLOAD_STALL)
+            .await
+            .with_context(body_error)?;
+        if let Some(first) = &mut pending
+            && first.len() < crate::admission::SNIFF_BYTES
+        {
+            let mut joined = bytes::BytesMut::from(first.as_ref());
+            while joined.len() < crate::admission::SNIFF_BYTES {
+                let Some(chunk) = next_chunk(&mut resp, DOWNLOAD_STALL)
+                    .await
+                    .with_context(body_error)?
+                else {
+                    break;
+                };
+                joined.extend_from_slice(&chunk);
+            }
+            *first = joined.freeze();
+        }
+        let first = pending.as_deref().unwrap_or_default();
+        let head = first[..first.len().min(crate::admission::SNIFF_BYTES)].to_vec();
+        // GGUF models benefit from Cleave's sparse file reader. Other large
+        // downloads can share the original bytes, including disk images
+        // whose type can only be identified from the end of the file.
+        let map_input = head.len() == crate::admission::SNIFF_BYTES && !head.starts_with(b"GGUF");
+        let mut file = snapshot::Writer::new(&spool.dir, &sha256[..16], map_input)
+            .with_context(|| format!("cannot create spool file in {}", spool.dir.display()))?;
         let mut written: u64 = 0;
         let mut hasher = Sha256::new();
-        let mut pending = first;
         while let Some(chunk) = pending {
             written += chunk.len() as u64;
             if written > MAX_JOB_BYTES {
@@ -5633,14 +5635,13 @@ impl Hopper {
             hasher.update(&chunk);
             pending = next_chunk(&mut resp, DOWNLOAD_STALL)
                 .await
-                .with_context(|| {
-                    format!("download body failed: path={path} sha256={sha256} url={url}")
-                })?;
+                .with_context(body_error)?;
         }
-        file.flush()
+        verify_download_digest(hasher.finalize().into(), sha256, path, &url, route)?;
+        let file = file
+            .finish(reservation)
             .await
             .with_context(|| format!("spool flush failed: sha256={sha256}"))?;
-        verify_download_digest(hasher.finalize().into(), sha256, path, &url, route)?;
         tracing::info!(
             sha256 = %sha256,
             file = %path,
@@ -5648,16 +5649,11 @@ impl Hopper {
             elapsed_ms = scan::duration_ms(start.elapsed()),
             "download spooled to disk via {route}",
         );
-        if let Some(path) = temp {
-            return Ok(SpoolFile::Named(path));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            file.sync_data().await?;
-            Ok(SpoolFile::Mapped(snapshot::finish(file.into_std().await)?))
-        }
-        #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("missing spool path")
+        Ok(SpooledPayload {
+            file,
+            head,
+            size: written,
+        })
     }
 
     /// Open a download stream for a sample from `/v1/files/{sha256}`. Returns
@@ -6633,12 +6629,12 @@ mod tests {
             disk_headroom_bytes: 0,
         };
         // Built directly: `SpoolReservation::new` would create the spool dir.
-        let mut reservation = SpoolReservation {
+        let reservation = SpoolReservation {
             size: 0,
             spool: Arc::new(spool),
         };
         let err = test_hopper("http://127.0.0.1:1")
-            .download_to_spool(&mut reservation, "../../escape", "samples/x.bin")
+            .download_to_spool(reservation, "../../escape", "samples/x.bin")
             .await
             .expect_err("a malformed digest must not name a spool file")
             .to_string();
@@ -6712,9 +6708,7 @@ mod tests {
         let PrefetchData::Spooled(payload) = data else {
             panic!("payload above the memory threshold must spool to disk");
         };
-        let SpoolFile::Named(path) = &payload.file else {
-            panic!("small spool must be named")
-        };
+        let path = payload.file.path();
         assert_eq!(std::fs::read(path).unwrap(), PAYLOAD);
         assert_eq!(spool.used.load(Ordering::Acquire), PAYLOAD.len() as u64);
 
@@ -6731,11 +6725,11 @@ mod tests {
 
         // Cover both a known large payload and the unknown-size fallback from
         // the bounded memory download to disk.
-        for claimed_size in [64, -1] {
+        for claimed_size in [1024, -1] {
             let parent = tempfile::tempdir().unwrap();
             let spool = Arc::new(SpoolState {
                 dir: parent.path().to_path_buf(),
-                budget_bytes: 128,
+                budget_bytes: 2048,
                 used: AtomicU64::new(0),
                 mem_threshold_bytes: 4,
                 disk_headroom_bytes: 0,
@@ -6748,9 +6742,13 @@ mod tests {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     read_target(&mut stream).await.unwrap();
                     stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial!")
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
                         .await
                         .unwrap();
+                    // Force the named spool so we can observe the partial file.
+                    let mut prefix = [0; crate::admission::SNIFF_BYTES];
+                    prefix[..4].copy_from_slice(b"GGUF");
+                    stream.write_all(&prefix).await.unwrap();
                     // Hold the connection open with an unfinished body.
                     streams.push(stream);
                 }
@@ -6760,7 +6758,7 @@ mod tests {
                 fetch_payload(
                     &test_hopper(&format!("http://{addr}")),
                     &download_spool,
-                    &claim_job(&sha256_hex(&[0; 64]), "samples/partial.bin", claimed_size),
+                    &claim_job(&sha256_hex(&[0; 1024]), "samples/partial.bin", claimed_size),
                 )
                 .await
             });
@@ -7004,9 +7002,7 @@ mod tests {
         let PrefetchData::Spooled(payload) = data else {
             panic!("payload above the memory threshold must spool to disk");
         };
-        let SpoolFile::Named(path) = &payload.file else {
-            panic!("small spool must be named")
-        };
+        let path = payload.file.path();
         assert_eq!(std::fs::read(path).unwrap(), PAYLOAD);
         assert!(dir.is_dir(), "the spool dir should have been recreated");
     }
@@ -7414,12 +7410,53 @@ mod tests {
             let PrefetchData::Spooled(payload) = data else {
                 panic!("claimed={claimed}: over-threshold body must not stage in memory");
             };
-            let SpoolFile::Named(path) = &payload.file else {
-                panic!("small spool must be named")
-            };
+            let path = payload.file.path();
             assert_eq!(std::fs::read(path).unwrap(), PAYLOAD);
             assert_eq!(budget.used.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn chunked_archive_holds_spool_budget_until_last_reader() {
+        // The server sends four bytes per chunk. A tar signature appears in
+        // the middle of the header, well after the first chunk.
+        let mut body = [0_u8; 600];
+        body[257..262].copy_from_slice(b"ustar");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_target(&mut stream).await;
+            respond_chunked(&mut stream, &body).await;
+        });
+        let spool = test_spool(4);
+        let job = claim_job(&sha256_hex(&body), "samples/test.tar", 10);
+        let hopper = test_hopper(&format!("http://{addr}"));
+        let data = fetch_payload(&hopper, &spool, &job).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            sniff(Some(&data), None).await.unwrap(),
+            body[..crate::admission::SNIFF_BYTES]
+        );
+        let PrefetchData::Spooled(payload) = data else {
+            panic!("must spool")
+        };
+        assert_eq!(payload.size, body.len() as u64);
+        match payload.file {
+            #[cfg(target_os = "linux")]
+            SpoolFile::Mapped(bytes) => {
+                let reader = bytes.slice(257..262);
+                assert_eq!(bytes.as_ref(), body);
+                drop(bytes);
+                assert!(spool.used.load(Ordering::Acquire) >= body.len() as u64);
+                assert_eq!(reader.as_ref(), b"ustar");
+            }
+            SpoolFile::Named { path, .. } => {
+                // Hosts without private temporary files keep using paths.
+                assert_eq!(std::fs::read(path).unwrap(), body);
+            }
+        }
+        assert_eq!(spool.used.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -7435,7 +7472,7 @@ mod tests {
         let expected = sha256_hex(b"expected spooled bytes");
         let err = test_hopper(&format!("http://{addr}"))
             .download_to_spool(
-                &mut SpoolReservation {
+                SpoolReservation {
                     size: 0,
                     spool: test_spool(0),
                 },
@@ -7866,6 +7903,31 @@ mod tests {
             snap.last_error.as_ref().map(|(_, msg)| msg.as_str()),
             Some("boom")
         );
+    }
+
+    #[tokio::test]
+    async fn wide_gate_reserves_one_large_start_within_its_limit() {
+        let gate = CleaveGate::new(32, 1, MIB);
+        let mut permits = Vec::new();
+        for _ in 0..31 {
+            permits.push(gate.admit(2 * MIB).await.unwrap());
+        }
+        let wait = Duration::from_millis(50);
+        assert!(
+            tokio::time::timeout(wait, gate.admit(2 * MIB))
+                .await
+                .is_err()
+        );
+        let _large = tokio::time::timeout(wait, gate.admit(GIB))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tokio::time::timeout(wait, gate.admit(GIB)).await.is_err());
+        permits.pop();
+        let _second = tokio::time::timeout(wait, gate.admit(GIB))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

@@ -117,13 +117,20 @@ impl Hardware {
             return vec![("CLEAVE_RAYON_THREADS", self.rayon_threads())];
         }
         let pool = self.cores.div_ceil(2);
+        // Owners can wait for their nested work while the remaining
+        // top-level analyses make progress on their blocking threads.
+        let owners = pool.div_ceil(8);
         vec![
             ("CLEAVE_RAYON_THREADS", pool),
-            ("CLEAVE_INNER_PARALLEL_OWNERS", pool.div_ceil(8)),
+            ("CLEAVE_INNER_PARALLEL_OWNERS", owners),
             ("CLEAVE_REGEX_SCRATCH_MB", 4),
-            ("CLEAVE_MEMBER_WINDOW_MB", 128),
-            ("SCAN_CLEAVE_CONCURRENCY", self.cores - self.cores / 4),
-            ("SCAN_STAGED_BUFFER_MB", 2048),
+            ("CLEAVE_MEMBER_WINDOW_MB", 48),
+            ("SCAN_CLEAVE_CONCURRENCY", pool + owners),
+            ("SCAN_SMALL_LANE", self.cores.div_ceil(4)),
+            ("SCAN_SMALL_JOB_MB", 4),
+            ("SCAN_STAGED_BUFFER_MB", 512),
+            #[cfg(target_os = "linux")]
+            ("SCAN_SPOOL_THRESHOLD_MB", 16),
         ]
     }
 
@@ -232,7 +239,11 @@ mod tests {
         );
         let defaults = host.analysis_defaults(true);
         assert!(defaults.contains(&("CLEAVE_RAYON_THREADS", 32)));
-        assert!(defaults.contains(&("SCAN_CLEAVE_CONCURRENCY", 48)));
+        assert!(defaults.contains(&("SCAN_CLEAVE_CONCURRENCY", 36)));
+        assert!(defaults.contains(&("SCAN_SMALL_LANE", 16)));
+        assert!(defaults.contains(&("SCAN_SMALL_JOB_MB", 4)));
+        #[cfg(target_os = "linux")]
+        assert!(defaults.contains(&("SCAN_SPOOL_THRESHOLD_MB", 16)));
         let limited = Hardware::new(Some(64), Some(128), 256 * GIB, Some(6));
         assert_eq!(
             limited.analysis_defaults(true),
