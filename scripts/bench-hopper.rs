@@ -71,8 +71,7 @@ struct Args {
     #[arg(long)]
     dump: Option<PathBuf>,
 
-    /// Write every decompressed result body to this directory as `<sha>.json`,
-    /// for detection-fingerprint comparison between worker runs.
+    /// Write decompressed results as `<sha>.json` and `<sha>.<n>.json` for duplicates.
     #[arg(long)]
     dump_bodies: Option<PathBuf>,
 
@@ -239,9 +238,7 @@ struct BenchHopper {
     results: Arc<AtomicUsize>,
     timings: Mutex<Timings>,
     dump: Option<Arc<Mutex<File>>>,
-    /// Directory each decompressed result body is written to as `<sha>.json`,
-    /// for detection-fingerprint comparison between worker runs. Overwrites are
-    /// fine: posts are idempotent, so identical shas carry identical bodies.
+    /// Keep every response for parity checks, including repeated inputs.
     dump_bodies: Option<PathBuf>,
     /// Summary JSON destination, rewritten after every result post so the file
     /// is always current no matter when the harness stops this process.
@@ -472,7 +469,19 @@ impl BenchHopper {
             let _ = writeln!(dump.lock().unwrap_or_else(PoisonError::into_inner), "{sha}");
         }
         if let Some(dir) = &self.dump_bodies {
-            let _ = std::fs::write(dir.join(format!("{sha}.json")), &json);
+            let mut path = dir.join(format!("{sha}.json"));
+            for n in 1.. {
+                match File::create_new(&path) {
+                    Ok(mut file) => {
+                        file.write_all(&json)?;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        path = dir.join(format!("{sha}.{n}.json"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
         self.record_result(&sha);
         if let Some(path) = &self.summary {
@@ -1010,12 +1019,16 @@ mod tests {
             BenchHopper::build(&data, None, Some(bodies.clone()), Order::Fifo, None).unwrap();
         let port = hopper.serve(0).unwrap().port;
 
-        // Compressed and raw (uncompressed-fallback) bodies both land as
-        // decompressed `<sha>.json`.
+        // Keep both the compressed and raw posts for the same input.
         post_result(port, &compressed);
         let dumped = std::fs::read(bodies.join(format!("{h}.json"))).unwrap();
         assert_eq!(dumped, json.as_bytes());
-        post_result(port, json.as_bytes());
+        let raw = json.replace("\"w\"", "\"other\"");
+        post_result(port, raw.as_bytes());
+        assert_eq!(
+            std::fs::read(bodies.join(format!("{h}.1.json"))).unwrap(),
+            raw.as_bytes()
+        );
         let dumped = std::fs::read(bodies.join(format!("{h}.json"))).unwrap();
         assert_eq!(dumped, json.as_bytes());
     }

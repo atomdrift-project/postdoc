@@ -2,6 +2,7 @@
 """Require complete worker-result parity before accepting a throughput gain."""
 
 import argparse
+from collections import Counter, namedtuple
 import json
 import math
 from pathlib import Path
@@ -49,6 +50,9 @@ def host_observation(directory):
             "maximum_zfs_arc_credit_gib": maximum_arc_credit / 2**30}
 
 
+Replay = namedtuple("Replay", "manifest config summary fingerprints roots alerts")
+
+
 def inspect(directory):
     if (directory / "failure.json").exists():
         raise ValueError(f"{directory}: failed benchmark")
@@ -60,8 +64,8 @@ def inspect(directory):
         raise ValueError(f"{directory}: missing executable hash")
     manifest = read(directory, "manifest.json")
     hashes = [row["sha256"] for row in manifest]
-    if not hashes or len(hashes) != len(set(hashes)):
-        raise ValueError(f"{directory}: corpus must have unique content hashes")
+    if not hashes:
+        raise ValueError(f"{directory}: empty corpus")
     if summary["done"] != summary["jobs"] or summary["done"] != len(hashes):
         raise ValueError(f"{directory}: incomplete replay")
     wall = summary["process_wall_s"]
@@ -84,10 +88,26 @@ def inspect(directory):
                              str(directory / "responses"), "--content"],
                             capture_output=True, text=True, check=True)
     entries = json.loads(result.stdout)
-    fingerprints = {entry["file"]: entry for entry in entries}
-    if len(entries) != len(hashes) or set(fingerprints) != set(hashes):
+    # A duplicate's suffix records completion order, which can change between
+    # runs. Match identical outcomes first and retain every remaining copy.
+    fingerprints = Counter()
+    roots = Counter()
+    alerts = Counter()
+    for entry in entries:
+        sha = entry.pop("file").split(".", 1)[0]
+        if "content_sha256" in entry:
+            root = entry["files"][0]
+            if root["id"] != sha:
+                raise ValueError(f"{directory}: response does not match {sha}")
+            roots[sha, json.dumps(root, sort_keys=True)] += 1
+            for member in entry["files"][1:]:
+                level = (member["verdict"] or {}).get("class")
+                if level in ("suspicious", "hostile"):
+                    alerts[sha, member["id"], level] += 1
+        fingerprints[sha, json.dumps(entry, sort_keys=True)] += 1
+    if Counter(sha for sha, _ in fingerprints.elements()) != Counter(hashes):
         raise ValueError(f"{directory}: missing, duplicate, or unexpected outcomes")
-    return manifest, config, summary, fingerprints
+    return Replay(manifest, config, summary, fingerprints, roots, alerts)
 
 
 def main():
@@ -114,47 +134,68 @@ def main():
         raise ValueError("each repeat must be a distinct replay directory")
     groups = [[inspect(path) for path in group] for group in paths]
     before, after = groups[0][0], groups[1][0]
-    changed = set()
+    changed = Counter()
     runs = []
     for label, directories, group in zip(("before", "after"), paths, groups):
         for directory, replay in zip(directories, group):
-            if before[0] != replay[0]:
+            if before.manifest != replay.manifest:
                 raise ValueError(f"{directory}: input manifests differ")
             for key in ("workers", "max_rss_gb", "fetch", "allocator_config",
                         "models_dir", "traits_dir", "cache_dir", "tuning_env", "host_memory_guard"):
-                if before[1].get(key) != replay[1].get(key):
+                if before.config.get(key) != replay.config.get(key):
                     raise ValueError(f"{directory}: benchmark settings differ: {key}")
-            if replay[1]["binary_sha256"] != group[0][1]["binary_sha256"]:
+            if replay.config["binary_sha256"] != group[0].config["binary_sha256"]:
                 raise ValueError(f"{directory}: executable changed within {label} runs")
-            differences = [sha for sha in sorted(before[3]) if before[3][sha] != replay[3][sha]]
-            changed.update(differences)
-            final = replay[2]["cgroup"]["final"]
-            cpu_start = replay[2]["cgroup"].get("start", {}).get("cpu", {}).get("usage_usec")
+            missing = before.fingerprints - replay.fingerprints
+            differences = sorted(sha for sha, _ in missing.elements())
+            # Diagnostic only. Require a v8 root for every job on both sides.
+            root_changes = None
+            alert_changes = None
+            if before.roots.total() == replay.roots.total() == len(before.manifest):
+                root_changes = sorted(sha for sha, _ in (before.roots - replay.roots).elements())
+                removed, added = before.alerts - replay.alerts, replay.alerts - before.alerts
+                alert_changes = sorted({sha for sha, _, _ in removed + added})
+            changed |= missing
+            final = replay.summary["cgroup"]["final"]
+            cpu_start = replay.summary["cgroup"].get("start", {}).get("cpu", {}).get("usage_usec")
             cpu_end = final.get("cpu", {}).get("usage_usec")
             runs.append({"version": label, "directory": str(directory),
-                         "wall_s": replay[2]["process_wall_s"],
+                         "wall_s": replay.summary["process_wall_s"],
+                         "peak_rss_mib": replay.summary.get("peak_rss_mib"),
                          "peak_gib": final["peak_bytes"] / 2**30,
                          "cpu_s": (cpu_end - cpu_start) / 1e6 if cpu_start is not None and cpu_end is not None else None,
                          "host_observation": host_observation(directory),
+                         "changed_v8_roots": root_changes,
+                         "changed_v8_member_alerts": alert_changes,
                          "changed_outcomes": differences})
-    walls = [statistics.median(replay[2]["process_wall_s"] for replay in group) for group in groups]
+    walls = [statistics.median(replay.summary["process_wall_s"] for replay in group) for group in groups]
+    worker = {}
+    for label, group, wall in zip(("before", "after"), groups, walls):
+        rss = [replay.summary.get("peak_rss_mib") for replay in group]
+        worker[label] = {
+            "fastest_wall_s": min(replay.summary["process_wall_s"] for replay in group),
+            "median_jobs_per_s": len(before.manifest) / wall,
+            "median_peak_rss_mib": statistics.median(rss) if None not in rss else None,
+            "max_peak_rss_mib": max(rss) if None not in rss else None,
+        }
     ratio = walls[0] / walls[1]
     parity = not changed
-    candidate_peak = max(run[2]["cgroup"]["final"]["peak_bytes"] / 2**30 for run in groups[1])
+    candidate_peak = max(run.summary["cgroup"]["final"]["peak_bytes"] / 2**30 for run in groups[1])
     memory_ok = candidate_peak <= args.candidate_max_peak_gib
     report = {"before": str(args.before), "after": str(args.after),
-              "inputs": len(before[0]), "unchanged_outcomes": len(before[0]) - len(changed),
-              "changed_outcomes": sorted(changed), "complete_content_parity": parity,
+              "inputs": len(before.manifest), "unchanged_outcomes": len(before.manifest) - changed.total(),
+              "changed_outcomes": sorted(sha for sha, _ in changed.elements()), "complete_content_parity": parity,
               "before_wall_s": walls[0], "after_wall_s": walls[1],
+              "worker": worker,
               "runs_per_version": len(paths[0]), "aggregation": "median wall time", "runs": runs,
               "throughput_ratio": ratio, "throughput_gain_percent": (ratio - 1) * 100,
               "required_ratio": args.target, "target_met": ratio >= args.target and parity and memory_ok,
               "candidate_peak_gib": candidate_peak,
               "candidate_max_peak_gib": args.candidate_max_peak_gib,
               "candidate_memory_within_budget": memory_ok,
-              "before_tuning": before[1].get("tuning_env", {}),
-              "after_tuning": after[1].get("tuning_env", {}),
-              "note": "Full raw and ML content, excluding only ML analyzed_at. Errors are outcomes. Host interference and unchanged asset contents require separate evidence."}
+              "before_tuning": before.config.get("tuning_env", {}),
+              "after_tuning": after.config.get("tuning_env", {}),
+              "note": "Full content excludes scan times and ML analyzed_at. Errors are outcomes. V8 roots compare type, verdict and probability. Host interference and unchanged asset contents require separate evidence."}
     with args.report.open("x") as output:
         json.dump(report, output, indent=2)
         output.write("\n")

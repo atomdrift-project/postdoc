@@ -29,6 +29,8 @@ def v8_fingerprint(path, header, lines, content):
         if lines_read <= count:
             files.append({"id": record["sha256"], "type": record.get("type"),
                           "verdict": record.get("verdict")})
+            if content and lines_read == 1 and "prob" in (record.get("ml") or {}):
+                files[0]["prob"] = record["ml"]["prob"]
             if record.get("report"):
                 reports.append(record["report"])
         else:

@@ -108,6 +108,25 @@ impl Hardware {
         (self.budget_gib <= 5).then_some(16 << 20)
     }
 
+    /// A wide worker already runs many analyses on blocking threads.
+    /// Reserve Rayon for work within those analyses. Sizing both levels
+    /// for the full machine multiplies live archive and parser state.
+    /// See the triage replays in EXPERIMENTS.md.
+    pub(crate) fn analysis_defaults(self, worker: bool) -> Vec<(&'static str, usize)> {
+        if !worker || self.cores < 32 || self.rayon_threads() < self.cores.max(48) {
+            return vec![("CLEAVE_RAYON_THREADS", self.rayon_threads())];
+        }
+        let pool = self.cores.div_ceil(2);
+        vec![
+            ("CLEAVE_RAYON_THREADS", pool),
+            ("CLEAVE_INNER_PARALLEL_OWNERS", pool.div_ceil(8)),
+            ("CLEAVE_REGEX_SCRATCH_MB", 4),
+            ("CLEAVE_MEMBER_WINDOW_MB", 128),
+            ("SCAN_CLEAVE_CONCURRENCY", self.cores - self.cores / 4),
+            ("SCAN_STAGED_BUFFER_MB", 2048),
+        ]
+    }
+
     pub(crate) fn rayon_threads(self) -> usize {
         // At four slots the same 90-file run took 78.19 s with 6 threads
         // and 64.85 s with 10. Use two threads per budget GiB as a ceiling.
@@ -195,11 +214,30 @@ mod tests {
         // On the 16-core production worker 48 slots kept about nine cores
         // busy vs five at 32 slots. The server cap here is an extrapolation.
         let host = Hardware::new(Some(16), Some(32), 32 * GIB, Some(0));
+        assert_eq!(host.analysis_defaults(true), host.analysis_defaults(false));
         assert_eq!(host.worker_slots().get(), 48);
         assert_eq!(host.server_slots().get(), 16);
         assert_eq!(host.worker_claim_limit(), None);
         #[cfg(target_arch = "x86_64")]
         assert_eq!(host.rayon_threads(), 24);
+    }
+
+    #[test]
+    fn wide_workers_bound_nested_work_while_preserving_io_overlap() {
+        let host = Hardware::new(Some(64), Some(128), 256 * GIB, None);
+        assert_eq!(host.worker_slots().get(), 192);
+        assert_eq!(
+            host.analysis_defaults(false),
+            [("CLEAVE_RAYON_THREADS", host.rayon_threads())]
+        );
+        let defaults = host.analysis_defaults(true);
+        assert!(defaults.contains(&("CLEAVE_RAYON_THREADS", 32)));
+        assert!(defaults.contains(&("SCAN_CLEAVE_CONCURRENCY", 48)));
+        let limited = Hardware::new(Some(64), Some(128), 256 * GIB, Some(6));
+        assert_eq!(
+            limited.analysis_defaults(true),
+            [("CLEAVE_RAYON_THREADS", 12)]
+        );
     }
 
     #[test]

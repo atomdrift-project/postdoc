@@ -88,6 +88,9 @@ fletch = { git = "https://github.com/atomdrift-project/fletch.git" }
 # Writes the LLM inputs a hopper fixture hands back. Already in the graph.
 zstd = "0.13"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+memmap2 = "0.9"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -141,17 +144,16 @@ tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
 
 # DEVELOPMENT OVERRIDE — must be commented out before committing.
 #
-# postdoc lands alongside changes in scan and isomer that are not pushed yet,
-# so until they are, it builds against the checkouts beside it. `scripts/
-# pre-commit` refuses a commit while these lines are active, which is the
-# point: a committed path override builds against crates that exist on no
-# other machine. When the sibling changes land, comment this out and
-# `cargo update -p atomdrift-scan -p isomer -p cleave -p fletch`.
-#
-# Patching by source URL rather than adding path dependencies keeps one copy
-# of each crate in the graph. isomer reaches scan and cleave through the same
-# URLs, so without this its `scan::Classification` and postdoc's would be two
-# unrelated types that happen to share a name.
+# Use the sibling checkouts for the worker pool and archive changes.
+# Remove these patches and refresh the git pins after those changes land.
+[patch."https://github.com/atomdrift-project/cleave.git"]
+cleave = { path = "../cleave" }
+
+[patch."https://github.com/atomdrift-project/filefacts.git"]
+filefacts = { path = "../filefacts" }
+
+[patch."https://github.com/atomdrift-project/scan.git"]
+atomdrift-scan = { path = "../scan" }
 
 [profile.release]
 strip = "debuginfo"

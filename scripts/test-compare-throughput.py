@@ -29,6 +29,7 @@ class ThroughputAcceptanceTests(unittest.TestCase):
                 })
                 self.write(path / "summary.json", {
                     "jobs": 1, "done": 1, "process_wall_s": wall, "harness_wall_s": wall + 1,
+                    "peak_rss_mib": (100, 300, 200)[repeat],
                     "cgroup": {"final": {"events": {"oom": 0}, "peak_bytes": 2**30}},
                 })
                 self.write(path / "responses" / f"{sha}.json", {
@@ -48,6 +49,7 @@ class ThroughputAcceptanceTests(unittest.TestCase):
 
     def compare(self, *extra):
         report = self.root / "comparison.json"
+        report.unlink(missing_ok=True)
         command = [sys.executable, str(Path(__file__).with_name("compare-throughput.py")),
                    str(self.paths["before"][0]), str(self.paths["after"][0]),
                    "--report", str(report), *extra]
@@ -65,6 +67,28 @@ class ThroughputAcceptanceTests(unittest.TestCase):
         self.assertTrue(report["target_met"])
         self.assertTrue(report["candidate_memory_within_budget"])
         self.assertEqual(report["candidate_peak_gib"], 48)
+        self.assertEqual(report["worker"]["after"]["max_peak_rss_mib"], 300)
+        self.assertEqual(report["worker"]["after"]["median_peak_rss_mib"], 200)
+        self.assertEqual(report["worker"]["after"]["median_jobs_per_s"], 0.1)
+
+    def test_duplicate_inputs_match_by_content_in_any_order(self):
+        for label, runs in self.paths.items():
+            for run in runs:
+                path = next((run / "responses").iterdir())
+                self.write(run / "manifest.json", [
+                    {"path": name, "sha256": path.stem, "bytes": 1} for name in ("a", "b")
+                ])
+                summary = run / "summary.json"
+                self.write(summary, dict(json.loads(summary.read_text()), jobs=2, done=2))
+                duplicate = path.with_suffix(".1.json")
+                duplicate.write_bytes(path.read_bytes())
+                other = path if label == "before" else duplicate
+                self.write(other, {"raw": {"evidence": ["other"]}, "ml": {"lvl": 1}})
+        self.assertEqual(self.compare()[0], 0)
+        duplicate.write_bytes(path.read_bytes())
+        code, report = self.compare()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["unchanged_outcomes"], 1)
 
     def test_v8_compares_reports_across_different_scan_times(self):
         # Unicode line separators inside findings are data, not NDJSON boundaries.
@@ -82,6 +106,23 @@ class ThroughputAcceptanceTests(unittest.TestCase):
         code, report = self.compare()
         self.assertEqual(code, 0)
         self.assertTrue(report["complete_content_parity"])
+        self.assertEqual(report["runs"][-1]["changed_v8_roots"], [])
+        self.assertEqual(report["runs"][-1]["changed_v8_member_alerts"], [])
+        # A probability change matters even if the verdict stays benign.
+        artifact["ml"] = {"prob": 0.01}
+        path.write_text("\n".join([json.dumps(header), json.dumps(artifact),
+                                   json.dumps(member), finding]) + "\n")
+        code, report = self.compare()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["runs"][-1]["changed_v8_roots"], [path.stem])
+        del artifact["ml"]
+        member["verdict"] = {"class": "suspicious"}
+        path.write_text("\n".join([json.dumps(header), json.dumps(artifact),
+                                   json.dumps(member), finding]) + "\n")
+        code, report = self.compare()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["runs"][-1]["changed_v8_roots"], [])
+        self.assertEqual(report["runs"][-1]["changed_v8_member_alerts"], [path.stem])
 
     def test_rejects_one_oversized_repeat_despite_fast_median(self):
         self.peak(2, 49)

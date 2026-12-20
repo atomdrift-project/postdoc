@@ -180,6 +180,9 @@ def main():
             "SCAN_SPOOL_DIR", "SCAN_SPOOL_ROOT", "SCAN_SPOOL_THRESHOLD_MB",
             "SCAN_SPOOL_BUDGET_GB",
             "CLEAVE_MEMBER_WINDOW_MB", "CLEAVE_MEMBER_WINDOW_COUNT",
+            "CLEAVE_REGEX_SCRATCH_MB", "CLEAVE_HEAVY_MEMBER_PARALLEL",
+            "CLEAVE_SOURCE_LEAF_THREADS", "CLEAVE_NATIVE_MEMBER_THREADS",
+            "CLEAVE_SOURCE_FLIGHT_WAIT",
             "CLEAVE_PIPELINE_MEMBER_WINDOWS", "CLEAVE_RAYON_THREADS",
             "CLEAVE_INNER_PARALLEL_OWNERS", "RAYON_NUM_THREADS",
         ) if name in env},
@@ -244,8 +247,12 @@ def main():
                             rss = int(status.get("VmRSS", "0 kB").split()[0])
                             peak_kib = max(peak_kib, int(status.get("VmHWM", "0 kB").split()[0]))
                         sample = {"elapsed_s": elapsed, "rss_kib": rss, "peak_kib": peak_kib}
+<<<<<<< HEAD
                         if macos:
                             sample["host"] = mac_final
+=======
+                        sample["swap_kib"] = int(status.get("VmSwap", "0 kB").split()[0])
+>>>>>>> 3df848c (perf experiments)
                         if group:
                             sample["cgroup"] = cgroup_sample(group)
                             sample["host"] = host_load()

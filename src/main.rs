@@ -474,13 +474,17 @@ fn main() -> ExitCode {
     let hardware = tuning::Hardware::detect(cli.daemon.max_rss_gb, worker_mode);
     if worker_mode || matches!(cli.command, Command::Serve { .. }) {
         tracing::info!(?hardware, "detected analysis capacity");
-        if std::env::var_os("CLEAVE_RAYON_THREADS").is_none() {
-            // SAFETY: still single-threaded. The scan runtime reads this
-            // setting when it builds its global pool immediately below.
-            unsafe {
-                std::env::set_var("CLEAVE_RAYON_THREADS", hardware.rayon_threads().to_string())
-            };
-            tuning::AUTO_RAYON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worker = matches!(cli.command, Command::Worker { .. });
+        for (name, value) in hardware.analysis_defaults(worker) {
+            if std::env::var_os(name).is_some() {
+                continue;
+            }
+            // SAFETY: still single-threaded, before the runtime reads
+            // these settings and constructs the global pool.
+            unsafe { std::env::set_var(name, value.to_string()) };
+            if name == "CLEAVE_RAYON_THREADS" {
+                tuning::AUTO_RAYON.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 

@@ -123,7 +123,24 @@ worker keeps that priority ([DEPLOY.md](DEPLOY.md)).
 - **Rayon pool.** Automatic sizing uses the available logical CPUs, capped
   at two threads per whole GiB of budget. On x86-64 hosts with at least
   eight physical cores, the pool also caps threads at 1.5 times the core
-  count. Set `CLEAVE_RAYON_THREADS` to override its width.
+  count. Wide workers adjust this width as described below.
+- **Wide workers.** When at least 32 physical cores are available and the
+  sizing above allows at least 48 threads and one per core, the worker
+  sizes Rayon at half the physical cores. Blocking threads handle
+  top-level work, with up to three large analyses per four cores. On
+  a 64-core host this allows 48 large and 32 small analyses alongside
+  192 download and posting slots. It also defaults to 2 GiB of staged
+  inputs, 128 MiB archive member windows, 4 MiB of regex scratch per
+  logical CPU and one inner parallel owner per eight Rayon threads.
+  Explicit `CLEAVE_RAYON_THREADS`, `SCAN_CLEAVE_CONCURRENCY`,
+  `SCAN_SMALL_LANE`, `SCAN_STAGED_BUFFER_MB`, `CLEAVE_MEMBER_WINDOW_MB`,
+  `CLEAVE_REGEX_SCRATCH_MB` and `CLEAVE_INNER_PARALLEL_OWNERS` take
+  precedence over their respective defaults.
+- **Large queue inputs.** On hosts with at least 32 physical cores and
+  16 Rayon threads, jobs of 1 GiB or more share one extra analysis pool.
+  Its width is a quarter of the physical cores, capped at 16. The normal
+  admission and slot limits still apply. See the
+  [worker experiments](../EXPERIMENTS.md) for timings and peak memory.
 
 Sizing runs once at startup. It uses the smaller of physical RAM and the
 tightest cgroup `memory.high` or `memory.max` along the process hierarchy.
