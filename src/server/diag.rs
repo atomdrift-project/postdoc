@@ -38,6 +38,9 @@ pub(super) async fn health(State(state): State<Arc<AppState>>) -> Response {
     } else if !state.is_ready() {
         tracing::debug!("GET /_/health -> 503 (starting)");
         "starting"
+    } else if state.config.max_rss_bytes.is_some() && crate::memory::host_under_memory_pressure() {
+        tracing::debug!("GET /_/health -> 503 (degraded: kernel memory pressure)");
+        "degraded"
     } else if let Some((rss, max)) = cleave::memory_tracker::current_rss()
         .zip(state.config.max_rss_bytes)
         .filter(|&(rss, max)| rss > max.get())

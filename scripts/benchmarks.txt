@@ -32,6 +32,11 @@ Compare fingerprint.json before accepting any timing/memory result. Analysis
 errors are outcomes, not successful verdicts; inspect them even when the
 worker exits successfully. Repeat A/B runs when shared-host load is variable.
 
+On macOS the worker harness samples process RSS, kernel memory pressure and
+compression and swap counters. The replay stops at critical pressure. Set
+--rss-guard-gib to stop at a sampled RSS limit as well. Use the same guard
+and dataset for each run, and pause the live worker during timing.
+
 For the 40% sample-throughput target, compare complete current-format worker
 replays (including cgroup accounting) with:
 

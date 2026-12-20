@@ -114,6 +114,9 @@ worker keeps that priority ([DEPLOY.md](DEPLOY.md)).
   On Linux, a local cgroup limit of 6 GiB or less enables accounting for
   helpers, file cache and temporary files. Set `SCAN_ADMISSION_CGROUP=0`
   for process RSS or `1` for cgroup usage.
+  On macOS, kernel memory warnings pause new analyses until pressure clears,
+  including when the worker is idle. `SCAN_HOST_FLOOR_MB=0` disables this
+  host-wide check.
 - **Concurrency.** Workers overlap fetches and analysis with up to three
   slots per physical core. Allow two slots per whole GiB of memory budget
   above 3 GiB, with at least one slot. Override with `--workers`.
@@ -128,6 +131,11 @@ The default budget is 85% of that capacity, rounded down to whole GiB with
 a minimum of one. A positive `--max-rss-gb` replaces the percentage for
 sizing, up to the detected capacity. With `-1`, sizing uses the full
 capacity and the admission ceiling is disabled.
+
+On a 16 GiB Apple silicon host with four performance cores and four efficiency
+cores, a worker starts with six slots, eight analysis threads and an 8 GiB
+admission ceiling. These settings reduced wall time and memory compression on
+the M1 Mac mini replay.
 
 On a Steam Machine with six cores, twelve threads and a 6 GiB service
 limit, this gives four slots, ten analysis threads and a 5 GiB admission

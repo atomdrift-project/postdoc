@@ -14,17 +14,23 @@ pub(crate) struct Hardware {
     cores: usize,
     logical: usize,
     budget_gib: usize,
+    /// Slot limit for the 16 GiB Apple silicon configuration measured on mini.
+    apple_worker_slots: Option<usize>,
 }
 
 impl Hardware {
-    pub(crate) fn detect(max_rss_gb: Option<i64>) -> Self {
+    pub(crate) fn detect(max_rss_gb: Option<i64>, worker: bool) -> Self {
         let tracker = crate::memory::worker_memory_basis();
-        Self::new(
+        let mut hardware = Self::new(
             cleave::memory_tracker::physical_cpu_count(),
             cleave::memory_tracker::cpu_count(),
             tracker.bytes,
             max_rss_gb,
-        )
+        );
+        if worker && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            hardware = hardware.apple_worker_profile(tracker.bytes, max_rss_gb);
+        }
+        hardware
     }
 
     fn new(
@@ -48,7 +54,28 @@ impl Hardware {
             cores,
             logical,
             budget_gib,
+            apple_worker_slots: None,
         }
+    }
+
+    fn apple_worker_profile(mut self, bytes: u64, max_rss_gb: Option<i64>) -> Self {
+        if self.cores == 4 && self.logical == 8 && bytes == 16 * GIB {
+            // 2026-12-19, M1 mini, same 92 inputs and eight threads. Six
+            // slots and an 8 GiB admission limit took 247.04 s vs 267.77 s at
+            // 12 slots and 13 GiB and 257.64 s at four slots and 8 GiB.
+            // Six slots compressed 5,982 pages vs 17,710 at 12 slots.
+            // The runs used no swap. Apply the profile to this hardware
+            // configuration.
+            self.apple_worker_slots = Some(6);
+            if max_rss_gb.unwrap_or(0) == 0 {
+                self.budget_gib = self.budget_gib.min(8);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn budget_gib(self) -> usize {
+        self.budget_gib
     }
 
     pub(crate) fn worker_slots(self) -> NonZeroUsize {
@@ -58,8 +85,10 @@ impl Hardware {
         // 64.85 s at 4 slots/10 threads vs 66.37 s at 8/12. Extrapolate
         // two slots per GiB above a 3 GiB allowance for the shared engine.
         let memory_slots = self.budget_gib.saturating_sub(3).saturating_mul(2);
-        NonZeroUsize::new(self.cores.saturating_mul(3).min(memory_slots))
-            .unwrap_or(NonZeroUsize::MIN)
+        let cpu_slots = self
+            .apple_worker_slots
+            .unwrap_or(self.cores.saturating_mul(3));
+        NonZeroUsize::new(cpu_slots.min(memory_slots)).unwrap_or(NonZeroUsize::MIN)
     }
 
     pub(crate) fn server_slots(self) -> NonZeroUsize {
@@ -95,6 +124,40 @@ impl Hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_apple_silicon_worker_uses_mini_replay_settings() {
+        // The 92-file six-slot run was 20.73 s faster and compressed about
+        // one third as many pages as the 12-slot run. Keep all eight threads.
+        let host = Hardware::new(Some(4), Some(8), 16 * GIB, None);
+        assert_eq!(host.worker_slots().get(), 12);
+        // With four request slots, 32 Mac mini uploads gave 6.34/9.52 s p95
+        // at one/four clients with eight threads and 6.67/9.49 with four.
+        assert_eq!(host.server_slots().get(), 4);
+        assert_eq!(host.rayon_threads(), 8);
+        let worker = host.apple_worker_profile(16 * GIB, None);
+        assert_eq!(worker.worker_slots().get(), 6);
+        assert_eq!(worker.budget_gib(), 8);
+        assert_eq!(worker.rayon_threads(), 8);
+        assert_eq!(worker.worker_claim_limit(), None);
+
+        let bigger = Hardware::new(Some(4), Some(8), 24 * GIB, None);
+        assert_eq!(
+            bigger
+                .apple_worker_profile(24 * GIB, None)
+                .worker_slots()
+                .get(),
+            12
+        );
+
+        let explicit = Hardware::new(Some(4), Some(8), 16 * GIB, Some(10));
+        assert_eq!(
+            explicit
+                .apple_worker_profile(16 * GIB, Some(10))
+                .budget_gib(),
+            10
+        );
+    }
 
     #[test]
     fn fremont_under_the_six_gib_service_limit() {

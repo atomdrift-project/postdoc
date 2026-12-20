@@ -298,6 +298,8 @@ pub(crate) struct MemoryAdmission {
     used_fn: fn() -> Option<u64>,
     /// Live host-available-memory source; a field so tests can inject a value.
     available_fn: fn() -> Option<u64>,
+    /// Kernel pressure probe for platforms that cannot report available bytes.
+    host_pressure_fn: fn() -> bool,
     /// Host available memory the gate will not reserve into (0 = no host check).
     host_floor_bytes: u64,
 }
@@ -386,6 +388,7 @@ impl MemoryAdmission {
             released: Notify::new(),
             used_fn,
             available_fn: live_available,
+            host_pressure_fn: crate::memory::host_under_memory_pressure,
             host_floor_bytes,
         })
     }
@@ -480,6 +483,9 @@ impl MemoryAdmission {
                 }
                 self.log_inflight(match refusal {
                     Some(Refusal::Host { .. }) => "admission paused: host memory below floor",
+                    Some(Refusal::KernelPressure) => {
+                        "admission paused: kernel reports memory pressure"
+                    }
                     Some(Refusal::Rss { .. }) => "admission paused: process RSS at ceiling",
                     Some(Refusal::Reserved { .. }) | None => {
                         "admission paused: reservations at ceiling"
@@ -499,7 +505,10 @@ impl MemoryAdmission {
                 // This gate re-polls *live process memory*, so unless those pages
                 // also go back to the OS the pause sees no improvement and waits
                 // out the full re-poll for nothing.
-                if matches!(refusal, Some(Refusal::Host { .. } | Refusal::Rss { .. })) {
+                if matches!(
+                    refusal,
+                    Some(Refusal::Host { .. } | Refusal::Rss { .. } | Refusal::KernelPressure)
+                ) {
                     let reclaim = tokio::task::spawn_blocking(|| {
                         cleave::clear_all_thread_caches();
                         crate::allocator::trim();
@@ -532,6 +541,12 @@ impl MemoryAdmission {
         if self.ceiling_bytes == 0 {
             self.reserved.fetch_add(est, Ordering::AcqRel);
             return Ok(());
+        }
+
+        // The kernel signals pressure from all processes. Even a worker with
+        // no active jobs should wait, so the RSS escape hatch is below this.
+        if self.host_floor_bytes != 0 && (self.host_pressure_fn)() {
+            return Err(Refusal::KernelPressure);
         }
 
         let used = (self.used_fn)();
@@ -693,6 +708,8 @@ enum Refusal {
     Rss { used: u64 },
     /// The kernel's available memory minus this estimate is below the floor.
     Host { available: u64 },
+    /// macOS reached warning or critical VM pressure.
+    KernelPressure,
 }
 
 /// RAII reservation. Dropping it frees the budget and wakes every waiter.
@@ -782,6 +799,7 @@ mod tests {
             released: Notify::new(),
             used_fn,
             available_fn,
+            host_pressure_fn: || false,
             host_floor_bytes,
         })
     }
@@ -794,6 +812,18 @@ mod tests {
     /// 20 GB available on the host — ample.
     fn avail_20gb() -> Option<u64> {
         Some(20 * GB)
+    }
+
+    #[test]
+    fn kernel_pressure_blocks_even_the_first_job() {
+        let mut gate = gate_with_host(8 * GB, GB, no_used, no_used, GB);
+        let gate = Arc::get_mut(&mut gate).expect("unshared gate");
+        // Replay a warning for an otherwise idle worker sharing the Mac.
+        gate.host_pressure_fn = || true;
+        assert_eq!(gate.try_reserve(GB), Err(Refusal::KernelPressure));
+        assert_eq!(gate.reserved.load(Ordering::Relaxed), 0);
+        gate.host_pressure_fn = || false;
+        assert!(gate.try_reserve(GB).is_ok());
     }
 
     #[test]

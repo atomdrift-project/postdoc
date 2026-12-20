@@ -22,25 +22,49 @@ const GIB: u64 = 1024 * MIB;
 #[cfg(target_os = "linux")]
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// macOS reports VM pressure even when there is no available-memory estimate.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn host_under_memory_pressure() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&level);
+    // SAFETY: The name is NUL-terminated and the writable output is an int
+    // of length `len`. No input value is passed to this read-only sysctl.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    result == 0 && len == std::mem::size_of_val(&level) && macos_pressure_is_elevated(level)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) const fn host_under_memory_pressure() -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+const fn macos_pressure_is_elevated(level: i32) -> bool {
+    matches!(level, 2 | 4)
+}
+
 /// The worker's admission ceiling in bytes, resolved against this host; `None`
-/// when throttling is disabled. `Auto` is 85% of the cgroup-aware
-/// [`worker_memory_basis`], never below one GiB: slot count scales with cores,
-/// so larger hosts need a proportionate ceiling.
-pub(crate) fn worker_ceiling(policy: MaxRssPolicy) -> Option<NonZeroU64> {
-    NonZeroU64::new(worker_max_rss_gb(policy).saturating_mul(GIB))
+/// when throttling is disabled. The automatic value comes from the same
+/// hardware budget used to size the worker's analysis pool.
+pub(crate) fn worker_ceiling(policy: MaxRssPolicy, auto_gib: u64) -> Option<NonZeroU64> {
+    match policy {
+        MaxRssPolicy::Auto => NonZeroU64::new(auto_gib.saturating_mul(GIB)),
+        _ => policy.process_ceiling(),
+    }
 }
 
 /// Shared by startup sizing and the worker's live admission gate.
 pub(crate) fn automatic_budget_gib(bytes: u64) -> u64 {
     (bytes.saturating_mul(85) / 100 / GIB).max(1)
-}
-
-fn worker_max_rss_gb(policy: MaxRssPolicy) -> u64 {
-    match policy {
-        MaxRssPolicy::Disabled => 0,
-        MaxRssPolicy::Auto => automatic_budget_gib(worker_memory_basis().bytes),
-        MaxRssPolicy::Explicit(gb) => gb.get(),
-    }
 }
 
 /// Memory a process may size itself against, and where the number came from.
@@ -257,6 +281,16 @@ pub(crate) fn proc_memtotal_mb() -> Result<u64, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn macos_pressure_levels() {
+        // The Mac mini reported level 1 during the idle and loaded samples.
+        // Darwin uses 2 for warning and 4 for critical pressure.
+        assert!(!macos_pressure_is_elevated(0));
+        assert!(!macos_pressure_is_elevated(1));
+        assert!(macos_pressure_is_elevated(2));
+        assert!(macos_pressure_is_elevated(4));
+    }
+
     /// A disposable cgroup-shaped directory tree.
     struct TempTree(tempfile::TempDir);
 
@@ -340,15 +374,21 @@ mod tests {
     fn zero_resolves_a_real_ceiling_rather_than_meaning_unlimited() {
         // The collision: a front end passing raw 0 into Startup would disable
         // admission. Resolved, 0 must yield a positive ceiling.
-        assert!(worker_max_rss_gb(MaxRssPolicy::from_cli(0)) > 0);
+        assert_eq!(
+            worker_ceiling(MaxRssPolicy::from_cli(0), 8).map(NonZeroU64::get),
+            Some(8 * GIB),
+        );
         assert!(MaxRssPolicy::from_cli(0).process_ceiling().is_some());
     }
 
     #[test]
     fn negative_disables_and_explicit_is_verbatim() {
-        assert_eq!(worker_max_rss_gb(MaxRssPolicy::from_cli(-1)), 0);
+        assert_eq!(worker_ceiling(MaxRssPolicy::from_cli(-1), 8), None);
         assert_eq!(MaxRssPolicy::from_cli(-1).process_ceiling(), None);
-        assert_eq!(worker_max_rss_gb(MaxRssPolicy::from_cli(3)), 3);
+        assert_eq!(
+            worker_ceiling(MaxRssPolicy::from_cli(3), 8).map(NonZeroU64::get),
+            Some(3 * GIB),
+        );
         assert_eq!(
             MaxRssPolicy::from_cli(3)
                 .process_ceiling()
@@ -360,7 +400,7 @@ mod tests {
     #[test]
     fn auto_ceiling_never_exceeds_the_cgroup_limit() {
         if let Some(limit) = cgroup_memory_limit_bytes() {
-            let resolved_gb = worker_max_rss_gb(MaxRssPolicy::from_cli(0));
+            let resolved_gb = automatic_budget_gib(worker_memory_basis().bytes);
             assert!(
                 resolved_gb.saturating_mul(GIB) <= limit,
                 "resolved {resolved_gb} GiB exceeds cgroup limit {limit} bytes",

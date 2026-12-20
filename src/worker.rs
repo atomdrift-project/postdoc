@@ -763,6 +763,8 @@ pub(crate) struct Startup {
     pub(crate) workers: NonZeroUsize,
     /// Hardware-based default for the maximum advertised job size.
     pub(crate) claim_limit: Option<u64>,
+    /// Admission ceiling selected during hardware sizing for automatic mode.
+    pub(crate) auto_rss_gib: u64,
     /// `--max-rss-gb`, resolved here against this host's (cgroup-aware) memory.
     pub(crate) max_rss: MaxRssPolicy,
     /// Nice value for the process; 0 leaves it unchanged.
@@ -798,7 +800,7 @@ impl Startup {
         let tuning = WorkerTuning::from_env(self.claim_limit)?;
         let name = self.name.unwrap_or_else(default_worker_name);
         let workers = self.workers;
-        let max_rss = crate::memory::worker_ceiling(self.max_rss);
+        let max_rss = crate::memory::worker_ceiling(self.max_rss, self.auto_rss_gib);
         scan::memory::log_max_rss_resolution(
             "worker",
             self.max_rss,

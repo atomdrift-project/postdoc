@@ -1117,6 +1117,9 @@ impl AppState {
         let Some(max_rss_bytes) = self.config.max_rss_bytes.map(NonZeroU64::get) else {
             return Ok(());
         };
+        if crate::memory::host_under_memory_pressure() {
+            return Err(ApiError::overloaded());
+        }
         let Some(rss) = cleave::memory_tracker::current_rss() else {
             return Ok(());
         };

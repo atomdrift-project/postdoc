@@ -10,6 +10,8 @@ import argparse
 import hashlib
 import json
 import os
+import platform
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -53,6 +55,26 @@ def host_load():
             **read_memory_state()}
 
 
+def mac_memory_state(pid):
+    # ps RSS is sampled rather than a lifetime high-water mark on macOS.
+    result = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)],
+                            capture_output=True, text=True, check=False)
+    if not result.stdout.strip():
+        raise FileNotFoundError(f"worker {pid} exited")
+    rss = int(result.stdout)
+    pressure = int(subprocess.check_output(
+        ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True))
+    pages = subprocess.check_output(["vm_stat"], text=True)
+    page_size_match = re.search(r"page size of (\d+) bytes", pages)
+    if page_size_match is None:
+        raise RuntimeError("vm_stat did not report a page size")
+    page_size = int(page_size_match[1])
+    counters = {key.lower(): int(value) for key, value in re.findall(r"^([\w ]+):\s*(\d+)\.", pages, re.M)}
+    return rss, {"pressure_level": pressure, "page_size": page_size,
+                 **{key: counters[key] for key in ("swapins", "swapouts", "compressions")}}
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
@@ -72,7 +94,14 @@ def main():
                         help="measure a dedicated enclosing cgroup, including helpers, tmpfs, and file cache")
     parser.add_argument("--scratch-root", type=Path,
                         help="create and clean private scratch under this directory (e.g. /tmp); default: output/scratch")
+    parser.add_argument("--rss-guard-gib", type=float,
+                        help="abort the replay when sampled worker RSS exceeds this many GiB")
     args = parser.parse_args()
+    macos = platform.system() == "Darwin"
+    if args.measure_cgroup and platform.system() != "Linux":
+        parser.error("--measure-cgroup requires Linux")
+    if args.rss_guard_gib is not None and not 0 < args.rss_guard_gib < float("inf"):
+        parser.error("--rss-guard-gib must be finite and positive")
     if not args.dataset.is_dir() or (args.workers is not None and args.workers < 1):
         parser.error("dataset must be a directory and workers must be positive")
     for path in (args.binary, args.hopper):
@@ -102,9 +131,11 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     manifest = []
     for path in files:
+        digest = hashlib.sha256()
         with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        manifest.append({"path": str(path.relative_to(args.dataset)), "bytes": path.stat().st_size, "sha256": digest})
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+        manifest.append({"path": str(path.relative_to(args.dataset)), "bytes": path.stat().st_size, "sha256": digest.hexdigest()})
     if not manifest:
         parser.error("dataset has no regular files")
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -133,6 +164,7 @@ def main():
     (output / "config.json").write_text(json.dumps({
         "binary": str(args.binary.resolve()), "workers": args.workers,
         "max_rss_gb": args.max_rss_gb,
+        "rss_guard_gib": args.rss_guard_gib,
         "allocator_config": args.allocator_config,
         "fetch": args.fetch, "heap_sampling": args.heap, "scratch": str(scratch),
         "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
@@ -157,6 +189,8 @@ def main():
     peak_kib = peak_mappings = 0
     group_start = cgroup_sample(group) if group else None
     group_peak = {}
+    mac_start = mac_final = None
+    mac_max_pressure = 0
     try:
         with (output / "hopper.log").open("w") as log, (output / "hopper.err").open("w") as err:
             hopper = subprocess.Popen([str(args.hopper.resolve()), "--dataset", str(args.dataset.resolve()),
@@ -200,17 +234,25 @@ def main():
                     except (FileNotFoundError, json.JSONDecodeError):
                         pass  # The hopper rewrites the summary after each result.
                     try:
-                        status = dict(line.split(":", 1) for line in Path(f"/proc/{worker.pid}/status").read_text().splitlines())
-                        rss = int(status.get("VmRSS", "0 kB").split()[0])
-                        peak_kib = max(peak_kib, int(status.get("VmHWM", "0 kB").split()[0]))
+                        if macos:
+                            rss, mac_final = mac_memory_state(worker.pid)
+                            mac_start = mac_start or mac_final
+                            mac_max_pressure = max(mac_max_pressure, mac_final["pressure_level"])
+                            peak_kib = max(peak_kib, rss)
+                        else:
+                            status = dict(line.split(":", 1) for line in Path(f"/proc/{worker.pid}/status").read_text().splitlines())
+                            rss = int(status.get("VmRSS", "0 kB").split()[0])
+                            peak_kib = max(peak_kib, int(status.get("VmHWM", "0 kB").split()[0]))
                         sample = {"elapsed_s": elapsed, "rss_kib": rss, "peak_kib": peak_kib}
+                        if macos:
+                            sample["host"] = mac_final
                         if group:
                             sample["cgroup"] = cgroup_sample(group)
                             sample["host"] = host_load()
                             for name in ("anon", "shmem", "file", "kernel"):
                                 key = name + "_bytes"
                                 group_peak[key] = max(group_peak.get(key, 0), sample["cgroup"][key])
-                        if elapsed - last_mapping_check >= 10:
+                        if not macos and elapsed - last_mapping_check >= 10:
                             with Path(f"/proc/{worker.pid}/maps").open() as mappings:
                                 count = sum(1 for _ in mappings)
                             sample["mappings"] = count
@@ -218,9 +260,20 @@ def main():
                             last_mapping_check = elapsed
                         memory.write(json.dumps(sample) + "\n")
                         memory.flush()
+                        reason = None
+                        if mac_max_pressure >= 4:
+                            reason = "macOS reported critical memory pressure"
+                        elif args.rss_guard_gib is not None and rss > args.rss_guard_gib * 1024**2:
+                            reason = f"worker RSS exceeded the {args.rss_guard_gib:g} GiB benchmark guard"
+                        if reason:
+                            try:
+                                os.killpg(worker.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            raise RuntimeError(reason)
                     except FileNotFoundError:
                         pass
-                    time.sleep(.2)
+                    time.sleep(.5 if macos else .2)
             worker_wall_s = time.monotonic() - started
             # Freeze measurements before parsing the saved reports for parity.
             # Validation can allocate a large JSON graph and is not worker work.
@@ -254,6 +307,10 @@ def main():
             if group:
                 summary["cgroup"] = {"start": group_start, "final": group_final,
                                      "sampled_peak_by_type": group_peak}
+            if mac_start:
+                summary["macos_memory"] = {
+                    "start": mac_start, "final": mac_final, "peak_pressure_level": mac_max_pressure,
+                }
             (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
             print(json.dumps(summary, indent=2))
     except BaseException as error:

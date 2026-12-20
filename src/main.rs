@@ -470,8 +470,9 @@ fn main() -> ExitCode {
         spool.cleanup_abandoned();
     }
 
-    let hardware = tuning::Hardware::detect(cli.daemon.max_rss_gb);
-    if matches!(cli.command, Command::Worker { .. } | Command::Serve { .. }) {
+    let worker_mode = matches!(cli.command, Command::Worker { .. });
+    let hardware = tuning::Hardware::detect(cli.daemon.max_rss_gb, worker_mode);
+    if worker_mode || matches!(cli.command, Command::Serve { .. }) {
         tracing::info!(?hardware, "detected analysis capacity");
         if std::env::var_os("CLEAVE_RAYON_THREADS").is_none() {
             // SAFETY: still single-threaded. The scan runtime reads this
@@ -590,6 +591,7 @@ fn run(cli: Cli, hardware: tuning::Hardware) -> anyhow::Result<ExitCode> {
                     .workers
                     .unwrap_or_else(|| hardware.worker_slots()),
                 claim_limit: hardware.worker_claim_limit(),
+                auto_rss_gib: hardware.budget_gib() as u64,
                 max_rss: scan::memory::MaxRssPolicy::from_cli(cli.daemon.max_rss_gb.unwrap_or(0)),
                 nice,
                 data_dir,
