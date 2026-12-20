@@ -146,14 +146,8 @@ tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
 #
 # Use the sibling checkouts for the worker pool and archive changes.
 # Remove these patches and refresh the git pins after those changes land.
-[patch."https://github.com/atomdrift-project/cleave.git"]
-cleave = { path = "../cleave" }
 
-[patch."https://github.com/atomdrift-project/filefacts.git"]
-filefacts = { path = "../filefacts" }
 
-[patch."https://github.com/atomdrift-project/scan.git"]
-atomdrift-scan = { path = "../scan" }
 
 [profile.release]
 strip = "debuginfo"
