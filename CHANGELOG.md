@@ -2,6 +2,28 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.1.0 (2026-12-20)
+
+### Security
+
+- A tiny hostile SquashFS image could exhaust memory through `ruzstd` (RUSTSEC-2026-0344); the new decoder enforces limits.
+
+### Features
+
+- Analysis moves to scan 3.1, which traces Perl data flow and flags install hooks that reach suspicious scripts.
+- Uploads up to 8 GiB are accepted by default, up from 1 GiB; `--max-size-mb` changes that.
+
+### Fixes
+
+- Workers with 5 GiB or less stop claiming files over 16 MiB, which stalled them; `SCAN_MAX_CLAIM_MB` overrides.
+- On macOS, kernel memory pressure is no longer ignored: new analyses pause, and servers answer `503` until it clears.
+- Workers limited to 6 GiB or less on Linux now count helpers and scratch files against that limit.
+
+### Optimizations
+
+- Worker slots, server slots and analysis threads are now sized from cores and memory; `--workers` still overrides.
+- Servers now default to at most one slot per physical core, not three; excess requests get `429`.
+
 ## 1.0.0 (2026-12-16)
 
 ### Features
