@@ -23,6 +23,8 @@ All notable changes to postdoc. Versions follow [semantic versioning](https://se
 
 - Worker slots, server slots and analysis threads are now sized from cores and memory; `--workers` still overrides.
 - Servers now default to at most one slot per physical core, not three; excess requests get `429`.
+- On Linux, large downloads become private memory-mapped snapshots that the kernel can page out mid-scan.
+- Wide workers hold one slot for GiB-scale jobs, so the separate large-job pool no longer sits idle.
 
 ## 1.0.0 (2026-12-16)
 
