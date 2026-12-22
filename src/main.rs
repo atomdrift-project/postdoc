@@ -196,7 +196,7 @@ impl DaemonArgs {
 #[command(mut_arg("local", |arg| arg.hide(true)))]
 #[command(mut_arg("offline", |arg| arg.hide(true)))]
 // Scan's `--format` chooses interactive output (and its help describes
-// `--local` / Uplink behavior); postdoc serves JSON and never reads it.
+// `--local` / OpenHash behavior); postdoc serves JSON and never reads it.
 #[command(mut_arg("format", |arg| arg.hide(true)))]
 // The fleet analyzes with the zero-day feed. See `feed_choice`.
 #[command(mut_arg("feed", |arg| arg.default_value("zero-day")))]
@@ -743,7 +743,7 @@ mod tests {
     fn the_help_offers_no_local_mode() {
         let mut command = Cli::command();
         let help = command.render_long_help().to_string();
-        for flag in ["--local", "--offline", "Uplink"] {
+        for flag in ["--local", "--offline", "OpenHash"] {
             assert!(!help.contains(flag), "{flag} is listed:\n{help}");
         }
         // Rendering the root propagated the global flags to its subcommands.

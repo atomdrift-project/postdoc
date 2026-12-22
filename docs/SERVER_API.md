@@ -213,7 +213,7 @@ gets one answer and a caller need not know two services exist. Without
 `fires_at` is the level; `label` (a review's ruling) and `findings` say why,
 with outside evidence as `intel/` findings. `traits_version` and `traits_at`
 name the rules behind the verdict and when they were written, so a reader
-with rules of its own (`atomscan` asking Uplink) can tell whether its rules
+with rules of its own (`atomscan` asking OpenHash) can tell whether its rules
 would reach the same answer, or are older.
 
 `schema` is the version of the decision's shape, `4` today. From 2 on it

@@ -158,7 +158,7 @@ Run by hand, postdoc defaults to the zero-day feed, or to `auto` when
 `CLEAVE_TRAITS_DIR` is set. A missing or refused token stops it starting.
 A token refused at a later renewal is logged at error level while the
 installed rules go on serving. `postdoc login` signs an operator's own
-account in. postdoc never asks Uplink for a verdict, and refuses scan's
+account in. postdoc never asks OpenHash for a verdict, and refuses scan's
 `--local` and `--offline`.
 
 ## Hopper
