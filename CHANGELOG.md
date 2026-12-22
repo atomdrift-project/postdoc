@@ -2,6 +2,21 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.2.0 (2026-12-22)
+
+### Features
+
+- Analysis moves to scan 3.2, carving crontab jobs, systemd `Exec*` lines and desktop entries out as scripts.
+- Inline commands like `python3 -c` inside systemd units and desktop entries now unwrap to their real language, not shell.
+- HTML frames, helper-injected scripts and literal JavaScript `import()` calls are now tracked as references or imports.
+
+### Fixes
+
+- `--no-update` no longer demands a token for paid feeds whose rules are already on disk.
+- Multi-line UTF-16 strings in Windows and .NET binaries are no longer dropped as garbage.
+- Single-line shell pipelines with spaced separators or `/dev/null` redirections no longer slip past content detection.
+- Script and frame URLs carrying HTML character references are now decoded instead of skipped.
+
 ## 1.1.0 (2026-12-20)
 
 ### Security
