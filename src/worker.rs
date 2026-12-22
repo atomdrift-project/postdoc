@@ -7482,7 +7482,9 @@ mod tests {
                 assert!(spool.used.load(Ordering::Acquire) >= body.len() as u64);
                 assert_eq!(reader.as_ref(), b"ustar");
             }
-            SpoolFile::Named { path, .. } => {
+            // Bind the reservation too: a field left behind by the partial move
+            // would hold the budget until the end of the test.
+            SpoolFile::Named { path, _reservation } => {
                 // Hosts without private temporary files keep using paths.
                 assert_eq!(std::fs::read(path).unwrap(), body);
             }

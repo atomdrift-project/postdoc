@@ -364,6 +364,7 @@ mod tests {
             at: "2026-12-01T00:00:00Z".into(),
             purl: None,
             why: None,
+            label: None,
             hits: Vec::new(),
         };
         V1Decision::stored_with_policy(&verdict, None, FprSelection::Exact(25))

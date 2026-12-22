@@ -131,7 +131,7 @@ struct Chain {
     endpoints: [Endpoint; 3],
     requests: Requests,
     env: LlmEnv,
-    _tokens: tempfile::TempDir,
+    tokens: tempfile::TempDir,
 }
 
 impl Chain {
@@ -166,15 +166,14 @@ impl Chain {
                 "{},{},openrouter",
                 endpoints[0].url, endpoints[1].url
             )),
-            llm_token_file: Some(internal),
-            openrouter_token_file: Some(router),
+            token_dir: Some(tokens.path().to_owned()),
             ..Default::default()
         };
         Self {
             endpoints,
             requests,
             env,
-            _tokens: tokens,
+            tokens,
         }
     }
 
@@ -265,7 +264,7 @@ fn failed_model_discovery_retains_the_remaining_chain() {
 
 #[test]
 fn missing_openrouter_key_keeps_internal_failover_available() {
-    let mut chain = Chain::new(
+    let chain = Chain::new(
         StatusCode::OK,
         [
             StatusCode::SERVICE_UNAVAILABLE,
@@ -273,7 +272,7 @@ fn missing_openrouter_key_keeps_internal_failover_available() {
             StatusCode::OK,
         ],
     );
-    chain.env.openrouter_token_file = None;
+    std::fs::remove_file(chain.tokens.path().join("openrouter")).unwrap();
     let config = Args::parse_from(["postdoc"])
         .global
         .interpret_config_with(&chain.env)

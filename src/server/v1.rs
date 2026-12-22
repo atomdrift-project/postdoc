@@ -1497,6 +1497,7 @@ mod tests {
             at: "2026-10-29T00:00:00Z".into(),
             purl: None,
             why: None,
+            label: None,
             hits: Vec::new(),
         });
         for url in [
@@ -1609,6 +1610,7 @@ mod tests {
             at: "2026-01-02T00:00:00Z".into(),
             purl: Some(purl.into()),
             why: None,
+            label: None,
             hits: Vec::new(),
         });
         let calls = Arc::new(AtomicUsize::new(0));
