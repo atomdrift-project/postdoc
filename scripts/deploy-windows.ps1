@@ -199,6 +199,11 @@ New-Item -ItemType Directory -Force -Path $InstallDir, $StateHome, $LogDir, $Tok
 # and cache directories as %USERPROFILE%\AppData\{Roaming,Local}. It reports
 # "no data directory" rather than creating them, so they have to exist.
 New-Item -ItemType Directory -Force -Path (Join-Path $StateHome 'AppData\Roaming'), (Join-Path $StateHome 'AppData\Local') | Out-Null
+# The service runs as LocalSystem with this as its home and working directory,
+# and ProgramData lets any local user create files beneath it: one could plant
+# configuration, caches or a DLL for LocalSystem to load.
+& icacls.exe $StateHome /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { Die "could not restrict state directory ACL: $StateHome" }
 # Tokens are inherited by the service as LocalSystem. Remove ProgramData's
 # broader inherited read access so ordinary local users cannot read either
 # credential.

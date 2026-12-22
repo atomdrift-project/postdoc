@@ -545,7 +545,12 @@ pub(super) fn spawn_pusher(state: &Arc<AppState>) {
         tracing::info!("metrics push disabled (OTEL_METRICS_EXPORTER=none)");
         return;
     };
-    let client = match reqwest::Client::builder().timeout(PUSH_TIMEOUT).build() {
+    // The receiver is the address configured, never one it points at.
+    let client = match reqwest::Client::builder()
+        .timeout(PUSH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(%error, "metrics push disabled: no HTTP client");

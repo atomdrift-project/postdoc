@@ -3175,7 +3175,7 @@ impl SummaryTicker {
             tracing::warn!(
                 analysis_id = entry.analysis_id,
                 sha256 = %entry.sha,
-                file = %entry.file,
+                file = ?entry.file,
                 size_bytes = entry.size_bytes,
                 file_type = ?entry.file_type,
                 thread_id = entry.thread_id.load(Ordering::Relaxed),
@@ -3399,7 +3399,7 @@ impl SummaryTicker {
             tracing::error!(
                 analysis_id = entry.analysis_id,
                 sha256 = %entry.sha,
-                file = %entry.file,
+                file = ?entry.file,
                 size_bytes = entry.size_bytes,
                 thread_id = entry.thread_id.load(Ordering::Relaxed),
                 stuck_for_ms = scan::duration_ms(now.duration_since(entry.started)),
@@ -3479,7 +3479,7 @@ impl SummaryTicker {
                 tracing::warn!(
                     analysis_id = entry.analysis_id,
                     sha256 = %entry.sha,
-                    file = %entry.file,
+                    file = ?entry.file,
                     size_bytes = entry.size_bytes,
                     file_type = ?entry.file_type,
                     thread_id,
@@ -3493,7 +3493,7 @@ impl SummaryTicker {
                 tracing::info!(
                     analysis_id = entry.analysis_id,
                     sha256 = %entry.sha,
-                    file = %entry.file,
+                    file = ?entry.file,
                     size_bytes = entry.size_bytes,
                     file_type = ?entry.file_type,
                     thread_id,
@@ -5045,6 +5045,8 @@ fn dependency_http() -> Option<&'static reqwest::blocking::Client> {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(10))
+            // For the reasons in `Hopper::new`: this carries the same token.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(crate::USER_AGENT)
             .build()
             .map_err(|e| {
@@ -5502,7 +5504,7 @@ impl Hopper {
             && claimed > body_limit
         {
             anyhow::bail!(
-                "{DOWNLOAD_LIMIT_EXCEEDED}: Content-Length {claimed} exceeds {body_limit} bytes: path={path} sha256={sha256} url={url}",
+                "{DOWNLOAD_LIMIT_EXCEEDED}: Content-Length {claimed} exceeds {body_limit} bytes: path={path:?} sha256={sha256} url={url}",
             );
         }
         // Most hopper responses know their length. Allocate it once instead
@@ -5516,12 +5518,12 @@ impl Hopper {
         while let Some(chunk) = next_chunk(&mut resp, DOWNLOAD_STALL)
             .await
             .with_context(|| {
-                format!("download body failed: path={path} sha256={sha256} url={url}")
+                format!("download body failed: path={path:?} sha256={sha256} url={url}")
             })?
         {
             if buf.len() as u64 + chunk.len() as u64 > body_limit {
                 anyhow::bail!(
-                    "{DOWNLOAD_LIMIT_EXCEEDED}: body exceeds {body_limit} bytes: path={path} sha256={sha256} url={url}",
+                    "{DOWNLOAD_LIMIT_EXCEEDED}: body exceeds {body_limit} bytes: path={path:?} sha256={sha256} url={url}",
                 );
             }
             // Vec's geometric growth can exceed the reservation near the
@@ -5553,7 +5555,7 @@ impl Hopper {
         verify_download_digest(digest, sha256, path, &url, route)?;
         tracing::info!(
             sha256 = %sha256,
-            file = %path,
+            file = ?path,
             bytes = bytes.len(),
             elapsed_ms = scan::duration_ms(start.elapsed()),
             "download complete via {route}",
@@ -5587,7 +5589,8 @@ impl Hopper {
         // Re-create the spool dir if an OS temp sweep removed it since startup;
         // otherwise every large payload fails here for the life of the process.
         spool.ensure_dir()?;
-        let body_error = || format!("download body failed: path={path} sha256={sha256} url={url}");
+        let body_error =
+            || format!("download body failed: path={path:?} sha256={sha256} url={url}");
         // HTTP chunk boundaries must not decide how we classify the input.
         // Cache this prefix for admission so a queued map never has to fault
         // pages back in on an async thread.
@@ -5623,11 +5626,11 @@ impl Hopper {
             written += chunk.len() as u64;
             if written > MAX_JOB_BYTES {
                 anyhow::bail!(
-                    "download exceeded per-job cap of {MAX_JOB_BYTES} bytes: path={path} sha256={sha256}",
+                    "download exceeded per-job cap of {MAX_JOB_BYTES} bytes: path={path:?} sha256={sha256}",
                 );
             }
             reservation.cover(written).with_context(|| {
-                format!("spooled body outgrew its reservation: path={path} sha256={sha256}")
+                format!("spooled body outgrew its reservation: path={path:?} sha256={sha256}")
             })?;
             file.write_all(&chunk)
                 .await
@@ -5644,7 +5647,7 @@ impl Hopper {
             .with_context(|| format!("spool flush failed: sha256={sha256}"))?;
         tracing::info!(
             sha256 = %sha256,
-            file = %path,
+            file = ?path,
             bytes = written,
             elapsed_ms = scan::duration_ms(start.elapsed()),
             "download spooled to disk via {route}",
@@ -5673,12 +5676,12 @@ impl Hopper {
             .timeout(DOWNLOAD_TIMEOUT)
             .send()
             .await
-            .with_context(|| format!("download failed: path={path} sha256={sha256} url={url}"))?;
+            .with_context(|| format!("download failed: path={path:?} sha256={sha256} url={url}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = error_excerpt(resp).await;
             anyhow::bail!(
-                "download failed: path={path} sha256={sha256} url={url} status={status} body={body}",
+                "download failed: path={path:?} sha256={sha256} url={url} status={status} body={body}",
             );
         }
         Ok((resp, "/v1/files/"))
@@ -5963,7 +5966,7 @@ fn verify_download_digest(
 ) -> Result<()> {
     let Some(expected) = sha256_from_hex(expected_hex) else {
         anyhow::bail!(
-            "download has invalid expected sha256: path={path} sha256={expected_hex} url={url}"
+            "download has invalid expected sha256: path={path:?} sha256={expected_hex} url={url}"
         );
     };
     if actual == expected {
@@ -5973,13 +5976,13 @@ fn verify_download_digest(
     tracing::error!(
         expected_sha256 = %expected_hex,
         actual_sha256 = %actual_hex,
-        file = %path,
+        file = ?path,
         url = %url,
         route,
         "downloaded bytes failed sha256 verification"
     );
     anyhow::bail!(
-        "download sha256 mismatch: path={path} expected={expected_hex} actual={actual_hex} url={url}"
+        "download sha256 mismatch: path={path:?} expected={expected_hex} actual={actual_hex} url={url}"
     )
 }
 
@@ -6493,6 +6496,34 @@ mod tests {
         }
         let _ = stream.write_all(b"0\r\n\r\n").await;
         let _ = stream.flush().await;
+    }
+
+    /// A redirect is answered as it stands: following it would carry the
+    /// hopper token, and a dependency's bytes, wherever it pointed.
+    #[test]
+    fn the_dependency_client_does_not_follow_redirects() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/elsewhere\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let status = dependency_http()
+            .unwrap()
+            .get(format!("http://{addr}/v1/files"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+        server.join().unwrap();
     }
 
     #[tokio::test]

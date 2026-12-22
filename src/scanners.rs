@@ -25,7 +25,8 @@ mod malcontent;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -263,10 +264,75 @@ struct Ran {
     stderr: Vec<u8>,
 }
 
-/// Run `cmd` to completion, killing it past `timeout` and keeping at most
-/// `limit` bytes of each of its outputs. A failure is the object to record
-/// in place of an opinion.
+/// The environment a scanner process is given, by name: how to find programs,
+/// scratch space and its own settings, how to reach the network, and what
+/// Windows needs to start a process at all.
+const TOOL_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+];
+
+/// Prefixes of the other variables a scanner is given: locale, and the
+/// scanners' own settings.
+const TOOL_ENV_PREFIXES: &[&str] = &["LC_", "XDG_", "GUARDDOG_", "SEMGREP_", "MALCONTENT_"];
+
+/// How long a tool that has exited may take to give up its output pipes. What
+/// it wrote is already in them, so only a process it left behind takes longer.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a tool may take to say its version.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The most a tool may print when asked its version.
+const MAX_VERSION_OUTPUT: u64 = 64 << 10;
+
+/// Whether a scanner process is given the variable `name`.
+fn passes_env(name: &str) -> bool {
+    TOOL_ENV.contains(&name)
+        || TOOL_ENV_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        // Windows spells `Path` and `SystemRoot` as it likes.
+        || (cfg!(windows) && TOOL_ENV.iter().any(|known| known.eq_ignore_ascii_case(name)))
+}
+
+/// Run `cmd` to completion, killing it and what it started past `timeout`, and
+/// keeping at most `limit` bytes of each of its outputs. A failure is the
+/// object to record in place of an opinion.
+///
+/// The tool parses hostile input, so it gets only the environment
+/// [`passes_env`] admits: postdoc's own can carry the hopper and LLM tokens.
 fn run_tool(mut cmd: Command, name: &str, timeout: Duration, limit: u64) -> Result<Ran, Value> {
+    cmd.env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| key.to_str().is_some_and(passes_env)));
+    // A process group of its own, so a timeout reaches the helpers it started
+    // (GuardDog runs semgrep) and not just the tool.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -274,19 +340,20 @@ fn run_tool(mut cmd: Command, name: &str, timeout: Duration, limit: u64) -> Resu
         .spawn()
         .map_err(|e| failed("error", &format!("running {name}: {e}")))?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_tree(&mut child);
         return Err(failed(
             "error",
             &format!("{name}'s output was not captured"),
         ));
     };
     let read = |pipe: Box<dyn Read + Send>| {
+        let (done, output) = mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Vec::new();
             let _ = pipe.take(limit).read_to_end(&mut out);
-            out
-        })
+            let _ = done.send(out);
+        });
+        output
     };
     let (stdout, stderr) = (read(Box::new(stdout)), read(Box::new(stderr)));
     let deadline = Instant::now() + timeout;
@@ -294,41 +361,65 @@ fn run_tool(mut cmd: Command, name: &str, timeout: Duration, limit: u64) -> Resu
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 return Err(failed(
                     "timeout",
                     &format!("{name} gave no answer in {}s", timeout.as_secs()),
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(failed("error", &format!("waiting for {name}: {e}"))),
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(failed("error", &format!("waiting for {name}: {e}")));
+            }
         }
+    };
+    // Not a join: a process the tool left behind can hold the pipes open for
+    // as long as it likes, and would hold this analysis slot with them.
+    let drain = |output: mpsc::Receiver<Vec<u8>>| {
+        output.recv_timeout(DRAIN_TIMEOUT).map_err(|_| {
+            failed(
+                "error",
+                &format!("{name} exited but left a process holding its output"),
+            )
+        })
     };
     Ok(Ran {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: drain(stdout)?,
+        stderr: drain(stderr)?,
     })
+}
+
+/// Kill a tool that has not been reaped yet, with everything in its process
+/// group, and reap it.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `kill(2)` has no memory effects. `run_tool` made the child
+        // its own group's leader, and until it is reaped below its pid, and so
+        // the group's id, cannot belong to anything else.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The last word of `bin --version`, the way each of these tools prints its
 /// version (`malcontent version 1.28.1`, `guarddog, version 3.0.1`).
 fn tool_version(bin: &Path) -> Result<String> {
-    let out = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| anyhow::anyhow!("running {} --version: {e}", bin.display()))?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    let name = format!("{} --version", bin.display());
+    let out = run_tool(cmd, &name, VERSION_TIMEOUT, MAX_VERSION_OUTPUT)
+        .map_err(|e| anyhow::anyhow!("{}", e["error"].as_str().unwrap_or_default()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     match text.split_whitespace().last() {
         Some(version) if out.status.success() => Ok(version.to_owned()),
-        _ => bail!(
-            "{} --version said {:?} ({})",
-            bin.display(),
-            text.trim(),
-            out.status
-        ),
+        _ => bail!("{name} said {:?} ({})", text.trim(), out.status),
     }
 }
 
@@ -387,5 +478,90 @@ mod tests {
         assert_eq!(file_name("../../etc/passwd"), "passwd");
         assert_eq!(file_name(".."), "artifact");
         assert_eq!(file_name(""), "artifact");
+    }
+
+    #[test]
+    fn a_scanner_is_not_handed_postdocs_secrets() {
+        for secret in [
+            "HOPPER_TOKEN",
+            "SCAN_TOKEN",
+            "SCAN_LLM_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(!passes_env(secret), "{secret}");
+        }
+        for needed in ["PATH", "HOME", "TMPDIR", "LC_ALL", "GUARDDOG_PARALLELISM"] {
+            assert!(passes_env(needed), "{needed}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// The filter is applied to the process, a variable set on the command
+    /// included, and does not cost the tool its `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_runs_with_only_the_admitted_environment() {
+        let mut cmd = shell("env");
+        cmd.env("HOPPER_TOKEN", "hunter2");
+        let ran = run_tool(cmd, "env", Duration::from_secs(30), 1 << 20).unwrap();
+        let env = String::from_utf8(ran.stdout).unwrap();
+        assert!(!env.contains("hunter2"), "{env}");
+        assert!(env.lines().any(|l| l.starts_with("PATH=")), "{env}");
+        // Cargo sets these for the test itself, and they are not admitted.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert!(!env.contains("CARGO_MANIFEST_DIR="), "{env}");
+    }
+
+    /// A tool that exits and leaves a process holding its output is an error,
+    /// not a wait for that process.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_left_holding_the_output_does_not_hold_the_slot() {
+        let started = Instant::now();
+        let failure = run_tool(
+            shell("sleep 60 & echo done"),
+            "leaver",
+            Duration::from_secs(30),
+            1 << 20,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure["outcome"], "error", "{failure}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Timing out kills what the tool started along with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_kills_the_tools_children_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut cmd = shell("sleep 60 & echo $! > \"$1\"; wait");
+        cmd.arg("sh").arg(&pid_file);
+        let failure = run_tool(cmd, "slow", Duration::from_secs(2), 1 << 20)
+            .err()
+            .unwrap();
+        assert_eq!(failure["outcome"], "timeout", "{failure}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let alive = || {
+            Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        // Killed at once, but reaped by init in its own time.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "the tool's child outlived it");
     }
 }

@@ -68,7 +68,8 @@ if cmd == 'brew':
 if cmd == 'grep': done(subprocess.run(['/usr/bin/grep', *args]).returncode)
 if cmd == 'test':
     path = pathlib.Path(args[-1])
-    done(0 if (path.is_file() if args[0] == '-f' else path.exists()) else 1)
+    check = {'-f': path.is_file, '-L': path.is_symlink}.get(args[0], path.exists)
+    done(0 if check() else 1)
 if cmd == 'cat': print(pathlib.Path(args[-1]).read_text(), end=''); done()
 if cmd == 'sleep':
     if os.environ.get('MOCK_WORKER_CRASH'): s['running'] = False
@@ -317,6 +318,23 @@ class DeployTests(unittest.TestCase):
                 (host.operator / ".tok/scan").write_text("rotated API token\n")
                 self.assertEqual(host.run().returncode, 0)
                 self.assertEqual(host.state()["starts"], 2)
+
+    def test_a_symlink_in_the_service_home_stops_the_deploy(self):
+        for platform in UNIX:
+            for name in (".tok", "bin"):
+                with self.subTest(platform=platform, name=name):
+                    host = self.host(platform=platform, existing=True)
+                    victim = host.root / "victim"
+                    victim.mkdir()
+                    victim.chmod(0o755)
+                    host.home.mkdir(parents=True)
+                    (host.home / name).symlink_to(victim)
+                    result = host.run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("is a symlink", result.stderr)
+                    self.assertEqual(victim.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(list(victim.iterdir()), [])
+                    self.assertEqual(host.state()["starts"], 0)
 
     def test_legacy_credentials_migrate_without_overwriting_current_credentials(self):
         for platform in UNIX:

@@ -88,8 +88,12 @@ trap cleanup EXIT INT TERM
 
 # One authentication per host, reused by every later command — which is what
 # makes a parallel batch cost one touch of a hardware key rather than N.
+#
+# A host compiling flat out can leave sshd unanswered for minutes, so ssh sits
+# through ten of them; TIMEOUT is what bounds a deploy that is really wedged.
 SSH_OPTS="-o ControlMaster=auto -o ControlPath=$ctl/%C -o ControlPersist=900 \
-  -o ConnectTimeout=15 -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new"
+  -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
+  -o StrictHostKeyChecking=accept-new"
 
 case "$BATCH" in 0|1) ;; *) die "BATCH is 1 (every host at once) or 0 (servers one at a time), not '$BATCH'" ;; esac
 
@@ -432,13 +436,22 @@ deploy_host() {
     } | ssh $SSH_OPTS -- "$host" $remote_sh >"$logfile" 2>&1 &
     ssh_pid=$!
     # A wedged deploy must not hold the whole rollout. The killer races the
-    # deploy and loses in the normal case.
-    ( sleep "$TIMEOUT"; kill "$ssh_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    # deploy and loses in the normal case. Its trap takes the sleep down with it
+    # and exits cleanly, so the shell has no "Terminated" to report.
+    (
+        nap=
+        trap 'kill $nap; exit 0' TERM
+        sleep "$TIMEOUT" &
+        nap=$!
+        wait "$nap"
+        kill "$ssh_pid"
+    ) >/dev/null 2>&1 &
     killer=$!
 
     rc=0
     wait "$ssh_pid" || rc=$?
     kill "$killer" 2>/dev/null || true
+    wait "$killer" 2>/dev/null || true
     elapsed=$(( $(date +%s) - started ))
 
     case "$rc" in
@@ -449,6 +462,10 @@ deploy_host() {
         if [ "$elapsed" -ge "$TIMEOUT" ]; then
             echo "$host TIMEOUT" > "$work/$host.status"
             warn "$host: cut loose after ${elapsed}s"
+        elif [ "$rc" -eq 255 ]; then
+            # ssh's own exit status, not the deploy's.
+            echo "$host FAILED" > "$work/$host.status"
+            warn "$host: ssh connection lost after ${elapsed}s (rc=255)"
         else
             echo "$host FAILED" > "$work/$host.status"
             warn "$host: failed (rc=$rc)"

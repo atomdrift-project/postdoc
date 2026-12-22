@@ -580,6 +580,8 @@ fn run(cli: Cli, hardware: tuning::Hardware) -> anyhow::Result<ExitCode> {
             nice,
             follow_rules,
         } => {
+            // Every address may be sent the token while choosing the primary.
+            scan::hopper::warn_if_cleartext(&url);
             // Every default is settled by scan's own resolver, so a postdoc
             // worker and an atomscan worker start on identical footing — the
             // same model bundle, operating point, slot count, memory ceiling

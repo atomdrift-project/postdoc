@@ -473,7 +473,7 @@ impl MemoryAdmission {
                     // kill, so it is an error, not a routine pause.
                     tracing::error!(
                         sha256 = %sha256,
-                        path = %path,
+                        path = ?path,
                         host_available_mb = available / MIB,
                         host_floor_mb = self.host_floor_bytes / MIB,
                         job_est_mb = est / MIB,
@@ -686,7 +686,7 @@ impl MemoryAdmission {
             tracing::warn!(
                 slot,
                 sha256 = %sha256,
-                path = %path,
+                path = ?path,
                 file_type = %file_type,
                 on_disk_mb = on_disk / MIB,
                 est_gb = *est as f64 / GIB,

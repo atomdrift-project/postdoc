@@ -146,6 +146,7 @@ if ! pw usershow "$SERVICE_USER" >/dev/null 2>&1; then
         -c "Atomdrift postdoc"
 fi
 $SUDO install -d -m0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME"
+refuse_symlinks
 $SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME/.tok"
 
 # The scanners postdoc checks at startup, installed and running before it is.

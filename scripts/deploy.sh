@@ -183,6 +183,7 @@ if [ "$STATE_HOME" = "$STATE_PARENT/postdoc" ]; then
     $SUDO chmod a+x "$STATE_PARENT"
 fi
 $SUDO install -d -m0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME"
+refuse_symlinks
 $SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME/.tok"
 
 # The scanners postdoc checks at startup, installed and running before it is.

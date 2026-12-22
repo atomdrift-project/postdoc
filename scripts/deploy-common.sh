@@ -17,6 +17,18 @@ trap cleanup EXIT
 # which cleave reads. deploy-macos.sh points it at ~/Library/Application Support.
 SERVICE_CONFIG_HOME=$STATE_HOME/.config
 
+# The service owns its home, and root creates and chowns directories in it,
+# following symlinks: a compromised service that swapped one in would be handed
+# the target. None of these is ever a symlink in an install of ours.
+refuse_symlinks() {
+    for state_dir in "$STATE_HOME/.tok" "$STATE_HOME/bin" "$STATE_HOME/tmp" "$STATE_HOME/Library" \
+        "$SERVICE_CONFIG_HOME" "$SERVICE_CONFIG_HOME/atomdrift"; do
+        if $SUDO test -L "$state_dir"; then
+            die "$state_dir is a symlink, which this deploy never creates; check the host for tampering, then remove it"
+        fi
+    done
+}
+
 token_present() { [ -r "$1" ] && grep -q '[^[:space:]]' "$1"; }
 check_token() {
     # A supplied blank credential is an error, never a request to remove auth.
@@ -128,6 +140,8 @@ prepare_credentials() {
     esac
 }
 install_credentials() {
+    # Again: installing the scanners can take minutes.
+    refuse_symlinks
     install_token "$HOPPER_TOKEN_FILE" hopper
     if [ "$MODE" = serve ]; then install_token "$SCAN_TOKEN_FILE" scan; fi
     install_token "$LLM_TOKEN_FILE" llm
