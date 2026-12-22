@@ -284,7 +284,6 @@ dependencies = [
 [[package]]
 name = "atomdrift-scan"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/scan.git#272f56132b95038e76c09f61cebf77cfcbb7eee9"
 dependencies = [
  "anyhow",
  "axum",
@@ -1886,7 +1885,6 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.4.1"
-source = "git+https://github.com/atomdrift-project/fletch.git#fc9d3f15af6fa0ee893bfa8868426d8d6047a0c9"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",

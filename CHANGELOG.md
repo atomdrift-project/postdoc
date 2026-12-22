@@ -12,6 +12,7 @@ All notable changes to postdoc. Versions follow [semantic versioning](https://se
 
 ### Fixes
 
+- Followed references no longer stall on slow servers: they get 3 seconds, and three timeouts in a row pause it for a minute.
 - `--no-update` no longer demands a token for paid feeds whose rules are already on disk.
 - Multi-line UTF-16 strings in Windows and .NET binaries are no longer dropped as garbage.
 - Single-line shell pipelines with spaced separators or `/dev/null` redirections no longer slip past content detection.

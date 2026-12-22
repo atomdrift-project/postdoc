@@ -94,6 +94,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
@@ -122,6 +123,11 @@ const EXIT_ERROR: u8 = 1;
 /// re-analysis, and a single 2 GiB artifact would churn a scan-sized cache.
 /// fletch's free-space floor still gives disk back before it fills.
 const FETCH_CACHE_BYTES: u64 = 80 << 30;
+
+/// How long the server of a followed reference may stay silent: twice what a
+/// scan at a terminal allows, since what a worker misses the corpus lacks and
+/// nobody is waiting on it.
+const REFERENCE_TIMEOUT: Duration = Duration::from_millis(3000);
 
 /// Settings both daemons take.
 ///
@@ -486,6 +492,15 @@ fn main() -> ExitCode {
                 tuning::AUTO_RAYON.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    // Before anything reads scan's settings.
+    if let Err(error) = scan::settings::configure(scan::settings::Settings {
+        reference_timeout: Some(REFERENCE_TIMEOUT),
+        ..Default::default()
+    }) {
+        eprintln!("postdoc: {error:#}");
+        return ExitCode::from(EXIT_ERROR);
     }
 
     // The global analysis pool atomscan runs on: its measured width (SMT-aware;
