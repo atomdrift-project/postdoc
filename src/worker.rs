@@ -111,6 +111,12 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// unbounded instead — a finite dataset must complete, not re-lease.)
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(15);
 
+/// How long a verdict waits for its LLM second opinion, so that hopper gets
+/// one post instead of a verdict and then the whole result again. Nine
+/// opinions in ten came within this on 2026-12-23. A slower one is posted as
+/// an amendment, so a busy endpoint delays a verdict by this much at most.
+const OPINION_WAIT: Duration = Duration::from_secs(10);
+
 /// Cap on census lines per log event, so a saturated worker cannot flood the
 /// log; the census is oldest first, so the most-stuck slots always appear.
 const CENSUS_MAX_LINES: usize = 64;
@@ -2339,11 +2345,14 @@ struct WorkerShared {
     /// Analyses that reached, and that left, their blocking thread.
     blocking_started: AtomicU64,
     blocking_finished: AtomicU64,
-    /// Second opinions run after the ML verdict was posted, skipped because
-    /// the backlog was full, and re-posted because they changed it.
+    /// Second opinions run, skipped because the backlog was full, posted with
+    /// the verdict, and posted after it as an amendment.
     llm_deferred: AtomicU64,
     llm_skipped: AtomicU64,
+    llm_merged: AtomicU64,
     llm_reposted: AtomicU64,
+    /// [`OPINION_WAIT`]; tests shorten it.
+    opinion_wait: Duration,
     /// Describe jobs running their LLM pass alone (see [`describe_only`]). No
     /// analysis holds a memory reservation for them, so the heartbeat names
     /// them from here to keep their claims from lapsing.
@@ -2411,7 +2420,8 @@ impl WorkerShared {
 
         tracing::info!(
             llm_backlog,
-            "two-phase post: LLM second opinions run after the ML verdict is posted (SCAN_LLM_BACKLOG)"
+            opinion_wait_secs = OPINION_WAIT.as_secs(),
+            "a verdict waits briefly for its LLM second opinion; a slower one is posted after it (SCAN_LLM_BACKLOG)"
         );
         tracing::info!(
             tail_cap,
@@ -2506,7 +2516,9 @@ impl WorkerShared {
             blocking_finished: AtomicU64::new(0),
             llm_deferred: AtomicU64::new(0),
             llm_skipped: AtomicU64::new(0),
+            llm_merged: AtomicU64::new(0),
             llm_reposted: AtomicU64::new(0),
+            opinion_wait: OPINION_WAIT,
             describing: Mutex::new(Vec::new()),
             metrics: WorkerMetrics::new(),
             poll_state: PollState::default(),
@@ -2894,38 +2906,30 @@ async fn finish_job(
         );
         shared.metrics.record_error(&e.to_string());
     }
-    // Phase 1: post the ML verdict now. Keep a copy only when a second opinion
-    // is pending, so a possible re-post has something to amend — or, without
-    // an interpreter, an input to leave on hopper.
-    let (post, later) = match outcome {
-        Ok(out) => {
-            let later = (out.result.pending_llm.is_some()
-                && (resources.interpret.is_some() || shared.hopper.takes_llm_input(&out.result)))
-            .then(|| (out.result.clone(), out.elapsed));
-            let verdict = Verdict {
-                result: out.result,
-                deps: out.deps,
-                elapsed: out.elapsed,
-            };
-            (Post::Verdict(verdict), later)
+    let out = match outcome {
+        Ok(out) => out,
+        Err(e) => {
+            let failed = Post::Failed(e.to_string());
+            shared.hopper.post_result(&job.sha256, failed).await;
+            complete_job(&shared, queue_id).await;
+            return;
         }
-        Err(e) => (Post::Failed(e.to_string()), None),
     };
-    shared.hopper.post_result(&job.sha256, post).await;
-    complete_job(&shared, queue_id).await;
-    // Phase 2: the second opinion, off the completion path.
-    if let Some((result, elapsed)) = later {
-        let describe = job.tier == TIER_MISSING_LLM;
-        second_opinion(
-            &shared,
-            llm_pass(&resources),
-            result,
-            elapsed,
-            &job.sha256,
-            describe,
-        )
-        .await;
-    }
+    let verdict = Verdict {
+        result: out.result,
+        deps: out.deps,
+        elapsed: out.elapsed,
+    };
+    let describe = job.tier == TIER_MISSING_LLM;
+    post_verdict(
+        &shared,
+        llm_pass(&resources),
+        verdict,
+        &job.sha256,
+        describe,
+        queue_id,
+    )
+    .await;
 }
 
 /// Count a job whose result is posted, stopping a `--max-jobs` run at its
@@ -3258,6 +3262,7 @@ impl SummaryTicker {
             deps_analyzed_total = progress.deps_analyzed,
             llm_deferred = shared.llm_deferred.load(Ordering::Relaxed),
             llm_skipped = shared.llm_skipped.load(Ordering::Relaxed),
+            llm_merged = shared.llm_merged.load(Ordering::Relaxed),
             llm_reposted = shared.llm_reposted.load(Ordering::Relaxed),
             llm_inputs_uploaded = ledger.uploaded.load(Ordering::Relaxed),
             llm_inputs_too_large = ledger.too_large.load(Ordering::Relaxed),
@@ -4586,8 +4591,84 @@ fn llm_pass(resources: &Arc<ModelResources>) -> Option<LlmPass> {
     }))
 }
 
-/// Phase 2 of the two-phase post: the LLM second opinion, run after the ML
-/// verdict is already on hopper, re-posting only if it changed anything.
+/// What became of an LLM second opinion.
+#[derive(Default)]
+struct Opinion {
+    /// The result with the LLM's answer, or its failure, folded in. `None`
+    /// when there is nothing to add to the verdict.
+    amended: Option<scan::engine::ScanResult>,
+    /// The input of a pass that did not complete, to leave on hopper, and why.
+    input: Option<(EncodedLlmInput, &'static str)>,
+}
+
+/// An encoded LLM input, or why it could not be encoded.
+type EncodedLlmInput = std::result::Result<bytes::Bytes, scan::engine::LlmInputError>;
+
+/// Post a job's verdict and complete the job. A verdict with a second opinion
+/// to come waits `opinion_wait` for it, so that hopper gets both in one post;
+/// a slower opinion is posted after the verdict, as an amendment. Stopping
+/// ends the wait, so that a drain does not spend its time on it.
+///
+/// The input of a pass that did not complete is left on hopper last, once the
+/// sample's verdict is there.
+async fn post_verdict(
+    shared: &WorkerShared,
+    pass: Option<LlmPass>,
+    mut verdict: Verdict,
+    sha256: &str,
+    describe: bool,
+    queue_id: u64,
+) {
+    let has_opinion = verdict.result.pending_llm.is_some()
+        && (pass.is_some() || shared.hopper.takes_llm_input(&verdict.result));
+    if !has_opinion {
+        let post = Post::Verdict(verdict);
+        shared.hopper.post_result(sha256, post).await;
+        complete_job(shared, queue_id).await;
+        return;
+    }
+    let elapsed = verdict.elapsed;
+    let opinion = second_opinion(shared, pass, verdict.result.clone(), elapsed, describe);
+    tokio::pin!(opinion);
+    let in_time = tokio::select! {
+        opinion = &mut opinion => Some(opinion),
+        _ = shared.stop.sleep(shared.opinion_wait) => None,
+    };
+    let input = if let Some(Opinion { amended, input }) = in_time {
+        if let Some(result) = amended {
+            shared.llm_merged.fetch_add(1, Ordering::Relaxed);
+            verdict.result = result;
+        }
+        let post = Post::Verdict(verdict);
+        shared.hopper.post_result(sha256, post).await;
+        complete_job(shared, queue_id).await;
+        input
+    } else {
+        let posted = async {
+            let post = Post::Verdict(verdict);
+            shared.hopper.post_result(sha256, post).await;
+            complete_job(shared, queue_id).await;
+        };
+        // Together, because the opinion may be next in line for the LLM
+        // backlog, and would hold up those behind it if it were not polled.
+        let ((), Opinion { amended, input }) = tokio::join!(posted, opinion);
+        if let Some(result) = amended {
+            shared.llm_reposted.fetch_add(1, Ordering::Relaxed);
+            let post = Post::Amended(Verdict {
+                result,
+                deps: Vec::new(),
+                elapsed,
+            });
+            shared.hopper.post_result(sha256, post).await;
+        }
+        input
+    };
+    if let Some((input, why)) = input {
+        shared.hopper.leave_llm_input(sha256, input, why).await;
+    }
+}
+
+/// Run the LLM second opinion of a result whose pass is pending.
 /// `Required` admissions wait for backlog room; `Optional` ones are skipped
 /// when there is none, so a saturated endpoint serves the cases that can
 /// change a verdict. A `describe` job (hopper's [`TIER_MISSING_LLM`]) waits
@@ -4595,22 +4676,20 @@ fn llm_pass(resources: &Arc<ModelResources>) -> Option<LlmPass> {
 /// hopper handed it out for, and skipping it would waste the analysis.
 ///
 /// A pass that does not complete — no interpreter (`pass` is `None`), skipped
-/// under load, or a failed call — leaves its input on hopper, so a worker with
-/// an interpreter can run it later without analyzing the sample again.
+/// under load, or a failed call — hands back its input, so a worker with an
+/// interpreter can run it later without analyzing the sample again.
 async fn second_opinion(
     shared: &WorkerShared,
     pass: Option<LlmPass>,
     mut result: scan::engine::ScanResult,
     elapsed: Duration,
-    sha256: &str,
     describe: bool,
-) {
+) -> Opinion {
     let Some(tier) = result.pending_llm.as_ref().map(|p| p.admitted.tier) else {
-        return;
+        return Opinion::default();
     };
     let Some(pass) = pass else {
-        hand_off(shared, result, elapsed, sha256, "no interpreter").await;
-        return;
+        return hand_off(shared, result, elapsed, "no interpreter").await;
     };
     let llm_queue = Arc::clone(&shared.llm_queue);
     let permit = if describe || tier == scan::interpret::LlmAdmission::Required {
@@ -4623,8 +4702,7 @@ async fn second_opinion(
         permit
     };
     let Some(permit) = permit else {
-        hand_off(shared, result, elapsed, sha256, "skipped under load").await;
-        return;
+        return hand_off(shared, result, elapsed, "skipped under load").await;
     };
     shared.llm_deferred.fetch_add(1, Ordering::Relaxed);
     // The pass takes the pending input; a copy is kept to hand on should the
@@ -4638,60 +4716,46 @@ async fn second_opinion(
     })
     .await
     else {
-        return;
+        return Opinion::default();
     };
     let failed = matches!(
         result.interpretation,
         Some(scan::interpret::Interpretation::Failed(_))
     );
-    let (result, encoded) = match pending {
+    let (result, input) = match pending {
         Some(pending) if failed && shared.hopper.takes_llm_input(&result) => {
             let analysis_ms = scan::duration_ms(elapsed);
             match encode_llm_input(result, pending, analysis_ms).await {
-                Some((result, encoded)) => (result, Some(encoded)),
-                None => return,
+                Some((result, encoded)) => (result, Some((encoded, "LLM call failed"))),
+                None => return Opinion::default(),
             }
         }
         _ => (result, None),
     };
-    if changed {
-        shared.llm_reposted.fetch_add(1, Ordering::Relaxed);
-        let verdict = Verdict {
-            result,
-            deps: Vec::new(),
-            elapsed,
-        };
-        shared
-            .hopper
-            .post_result(sha256, Post::Amended(verdict))
-            .await;
-    }
-    if let Some(encoded) = encoded {
-        shared
-            .hopper
-            .leave_llm_input(sha256, encoded, "LLM call failed")
-            .await;
+    Opinion {
+        amended: changed.then_some(result),
+        input,
     }
 }
 
-/// Leave `result`'s pending LLM pass on hopper, when hopper's describe tier
+/// `result`'s pending LLM pass, to leave on hopper when hopper's describe tier
 /// will want it. `why` says why this worker is not running it.
 async fn hand_off(
     shared: &WorkerShared,
     mut result: scan::engine::ScanResult,
     elapsed: Duration,
-    sha256: &str,
     why: &'static str,
-) {
+) -> Opinion {
     if !shared.hopper.takes_llm_input(&result) {
-        return;
+        return Opinion::default();
     }
     let Some(pending) = result.pending_llm.take() else {
-        return;
+        return Opinion::default();
     };
-    if let Some((_, encoded)) = encode_llm_input(result, pending, scan::duration_ms(elapsed)).await
-    {
-        shared.hopper.leave_llm_input(sha256, encoded, why).await;
+    let encoded = encode_llm_input(result, pending, scan::duration_ms(elapsed)).await;
+    Opinion {
+        amended: None,
+        input: encoded.map(|(_, encoded)| (encoded, why)),
     }
 }
 
@@ -4701,10 +4765,7 @@ async fn encode_llm_input(
     result: scan::engine::ScanResult,
     pending: scan::engine::PendingLlm,
     analysis_ms: u64,
-) -> Option<(
-    scan::engine::ScanResult,
-    std::result::Result<bytes::Bytes, scan::engine::LlmInputError>,
-)> {
+) -> Option<(scan::engine::ScanResult, EncodedLlmInput)> {
     tokio::task::spawn_blocking(move || {
         let encoded =
             scan::engine::LlmInput::encode(&result, &pending, analysis_ms).map(bytes::Bytes::from);
@@ -4770,10 +4831,10 @@ async fn decode_staged(
 }
 
 /// Run a decoded LLM input's pass and post the amendment exactly as
-/// [`second_opinion`] would have, so hopper records the `llm` juror on the
+/// [`post_verdict`] posts a late one, so hopper records the `llm` juror on the
 /// verdict it already holds. Hopper queued the job for this pass alone, so it
 /// waits for backlog room whatever its tier. A failed call still posts its
-/// failure, as phase 2 does, and puts `blob` back for another try.
+/// failure, as [`post_verdict`] does, and puts `blob` back for another try.
 async fn run_llm_only(
     shared: &WorkerShared,
     sha256: &str,
@@ -4886,9 +4947,9 @@ struct Verdict {
 
 /// What a job posts to `/v1/work/result`.
 enum Post {
-    /// The ML verdict, as soon as the analysis is done.
+    /// The verdict, with the LLM second opinion when it came in time.
     Verdict(Verdict),
-    /// The same result, amended by the LLM second opinion.
+    /// The same result, amended by a second opinion that came later.
     Amended(Verdict),
     /// Why there is no verdict (a [`JobError`]'s text).
     Failed(String),
@@ -8664,7 +8725,7 @@ mod tests {
         scan::engine::LlmInput::decode(blob).expect("the fixture input decodes")
     }
 
-    /// A result whose LLM pass is pending, as phase 1 leaves it.
+    /// A result whose LLM pass is pending, as the analysis leaves it.
     fn pending_result(class: u8, tier: &str) -> scan::engine::ScanResult {
         decoded(&input_blob(DESCRIBE_SHA, class, tier)).into_result()
     }
@@ -8718,6 +8779,36 @@ mod tests {
         Box::new(|_: &mut scan::engine::ScanResult| panic!("the LLM pass must not run"))
     }
 
+    /// Post `result` as a finished job does.
+    async fn post_pending(
+        shared: &WorkerShared,
+        pass: Option<LlmPass>,
+        result: scan::engine::ScanResult,
+        elapsed: Duration,
+        describe: bool,
+    ) {
+        let verdict = Verdict {
+            result,
+            deps: Vec::new(),
+            elapsed,
+        };
+        post_verdict(shared, pass, verdict, DESCRIBE_SHA, describe, 0).await;
+    }
+
+    /// The artifact's line of each result posted, in order.
+    fn posted_artifacts(seen: &SeenLog) -> Vec<serde_json::Value> {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter(|s| s.method == "POST")
+            .map(|s| {
+                assert_eq!(s.target, "/v1/work/result");
+                let body = zstd::decode_all(s.body.as_slice()).expect("zstd body");
+                let line = body.split(|&b| b == b'\n').nth(1);
+                serde_json::from_slice(line.expect("an artifact line")).expect("JSON")
+            })
+            .collect()
+    }
+
     /// Every request answered 204, except a result post, which gets 200.
     async fn accepting_hopper() -> (String, SeenLog) {
         recording_hopper(|seen| {
@@ -8749,15 +8840,7 @@ mod tests {
     async fn a_worker_without_an_interpreter_leaves_the_input_on_hopper() {
         let (base, seen) = accepting_hopper().await;
         let shared = test_shared(&test_config(&base), |_| {});
-        second_opinion(
-            &shared,
-            None,
-            pending_result(2, "Required"),
-            secs(3),
-            DESCRIBE_SHA,
-            false,
-        )
-        .await;
+        post_pending(&shared, None, pending_result(2, "Required"), secs(3), false).await;
         let input = uploaded_input(&seen);
         assert_eq!(input.sha256(), DESCRIBE_SHA);
         assert_eq!(input.analysis_ms(), 3000, "stamped with the analysis time");
@@ -8777,15 +8860,7 @@ mod tests {
         });
         let result = pending_result(0, "Optional");
         assert!(shared.hopper.takes_llm_input(&result));
-        second_opinion(
-            &shared,
-            Some(never_runs()),
-            result,
-            secs(1),
-            DESCRIBE_SHA,
-            false,
-        )
-        .await;
+        post_pending(&shared, Some(never_runs()), result, secs(1), false).await;
         let input = uploaded_input(&seen);
         assert_eq!(input.tier(), scan::interpret::LlmAdmission::Optional);
         assert_eq!(shared.llm_skipped.load(Ordering::Relaxed), 1);
@@ -8800,9 +8875,14 @@ mod tests {
         let mut result = pending_result(0, "Optional");
         result.pending_llm = None;
         assert!(!shared.hopper.takes_llm_input(&result));
-        second_opinion(&shared, None, result.clone(), secs(1), DESCRIBE_SHA, false).await;
-        hand_off(&shared, result, secs(1), DESCRIBE_SHA, "no interpreter").await;
-        assert!(requests(&seen).is_empty());
+        post_pending(&shared, None, result.clone(), secs(1), false).await;
+        let opinion = hand_off(&shared, result, secs(1), "no interpreter").await;
+        assert!(opinion.input.is_none());
+        assert_eq!(
+            requests(&seen),
+            [("POST".to_string(), "/v1/work/result".to_string())],
+            "the verdict alone",
+        );
     }
 
     /// A describe job that fell back to a full analysis waits for its pass
@@ -8821,14 +8901,7 @@ mod tests {
             shared.llm_queue.add_permits(1);
         };
         tokio::join!(
-            second_opinion(
-                &shared,
-                Some(graded_pass()),
-                result,
-                secs(1),
-                DESCRIBE_SHA,
-                true
-            ),
+            post_pending(&shared, Some(graded_pass()), result, secs(1), true),
             room,
         );
         assert_eq!(shared.llm_skipped.load(Ordering::Relaxed), 0);
@@ -8846,15 +8919,7 @@ mod tests {
             shared.llm_queue = Arc::new(Semaphore::new(0));
         });
         let result = pending_result(1, "Optional");
-        second_opinion(
-            &shared,
-            Some(never_runs()),
-            result,
-            secs(1),
-            DESCRIBE_SHA,
-            false,
-        )
-        .await;
+        post_pending(&shared, Some(never_runs()), result, secs(1), false).await;
         uploaded_input(&seen);
         assert_eq!(shared.llm_skipped.load(Ordering::Relaxed), 1);
     }
@@ -8864,22 +8929,14 @@ mod tests {
         let (base, seen) = accepting_hopper().await;
         let shared = test_shared(&test_config(&base), |_| {});
         let result = pending_result(2, "Required");
-        second_opinion(
-            &shared,
-            Some(failed_pass()),
-            result,
-            secs(1),
-            DESCRIBE_SHA,
-            false,
-        )
-        .await;
+        post_pending(&shared, Some(failed_pass()), result, secs(1), false).await;
         assert_eq!(
             requests(&seen),
             [
                 ("POST".to_string(), "/v1/work/result".to_string()),
                 ("PUT".to_string(), llm_input_target(DESCRIBE_SHA)),
             ],
-            "the failure is posted as phase 2 posts it, then the input is left",
+            "the failure is posted with the verdict, then the input is left",
         );
         let input = uploaded_input(&seen);
         assert_eq!(input.tier(), scan::interpret::LlmAdmission::Required);
@@ -8892,19 +8949,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_opinion_in_time_is_posted_with_the_verdict() {
+        let (base, seen) = accepting_hopper().await;
+        let shared = test_shared(&test_config(&base), |_| {});
+        let result = pending_result(2, "Required");
+        post_pending(&shared, Some(graded_pass()), result, secs(1), false).await;
+        let posts = posted_artifacts(&seen);
+        assert_eq!(posts.len(), 1, "one post, not a verdict and then again");
+        assert!(posts[0].get("llm").is_some(), "{}", posts[0]);
+        assert_eq!(shared.llm_merged.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.llm_reposted.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.completed.load(Ordering::Relaxed), 1);
+    }
+
+    /// An LLM pass that answers only once `release` is dropped or sent to.
+    fn held_pass() -> (std::sync::mpsc::Sender<()>, LlmPass) {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let grade = graded_pass();
+        let pass: LlmPass = Box::new(move |result| {
+            let _ = held.recv();
+            grade(result)
+        });
+        (release, pass)
+    }
+
+    /// Release `release` once hopper has been sent a verdict, which must not
+    /// have waited for the opinion.
+    async fn release_after_first_post(
+        shared: &WorkerShared,
+        seen: &SeenLog,
+        release: std::sync::mpsc::Sender<()>,
+    ) {
+        let posted = async {
+            while requests(seen).is_empty() || shared.completed.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(secs(5), posted)
+            .await
+            .expect("the verdict is posted without the opinion, and the job completed");
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_slow_opinion_is_posted_after_the_verdict() {
+        let (base, seen) = accepting_hopper().await;
+        let shared = test_shared(&test_config(&base), |shared| {
+            shared.opinion_wait = Duration::from_millis(20);
+        });
+        let (release, pass) = held_pass();
+        let result = pending_result(2, "Required");
+        tokio::join!(
+            post_pending(&shared, Some(pass), result, secs(1), false),
+            release_after_first_post(&shared, &seen, release),
+        );
+        let posts = posted_artifacts(&seen);
+        assert_eq!(posts.len(), 2, "the verdict, then the amendment");
+        assert!(posts[0].get("llm").is_none(), "{}", posts[0]);
+        assert!(posts[1].get("llm").is_some(), "{}", posts[1]);
+        assert_eq!(shared.llm_merged.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.llm_reposted.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.completed.load(Ordering::Relaxed), 1, "one job");
+    }
+
+    #[tokio::test]
+    async fn stopping_ends_the_wait_for_an_opinion() {
+        let (base, seen) = accepting_hopper().await;
+        let shared = test_shared(&test_config(&base), |shared| {
+            shared.opinion_wait = secs(3600);
+        });
+        let (release, pass) = held_pass();
+        let result = pending_result(2, "Required");
+        shared.stop.raise(Exit::Finished);
+        tokio::join!(
+            post_pending(&shared, Some(pass), result, secs(1), false),
+            release_after_first_post(&shared, &seen, release),
+        );
+        assert_eq!(posted_artifacts(&seen).len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_graded_pass_uploads_no_input() {
         let (base, seen) = accepting_hopper().await;
         let shared = test_shared(&test_config(&base), |_| {});
         let result = pending_result(2, "Required");
-        second_opinion(
-            &shared,
-            Some(graded_pass()),
-            result,
-            secs(1),
-            DESCRIBE_SHA,
-            false,
-        )
-        .await;
+        post_pending(&shared, Some(graded_pass()), result, secs(1), false).await;
         assert_eq!(
             requests(&seen),
             [("POST".to_string(), "/v1/work/result".to_string())]
@@ -8912,7 +9041,7 @@ mod tests {
         assert_eq!(shared.hopper.llm_inputs.uploaded.load(Ordering::Relaxed), 0);
     }
 
-    /// The LLM-only path posts the amendment phase 2 would have — the `llm`
+    /// The LLM-only path posts the amendment a late opinion would be — the `llm`
     /// juror on the artifact's line — and never touches an analysis.
     #[tokio::test]
     async fn a_describe_job_runs_its_llm_pass_alone_and_posts_an_amendment() {
@@ -9121,21 +9250,17 @@ mod tests {
             .with_ansi(false)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let (base, seen) =
-            recording_hopper(|_| ("404 Not Found", b"404 page not found".to_vec())).await;
+        let (base, seen) = recording_hopper(|seen| match seen.method.as_str() {
+            "PUT" => ("404 Not Found", b"404 page not found".to_vec()),
+            _ => ("200 OK", b"{}".to_vec()),
+        })
+        .await;
         let shared = test_shared(&test_config(&base), |_| {});
         for _ in 0..3 {
-            second_opinion(
-                &shared,
-                None,
-                pending_result(2, "Required"),
-                secs(1),
-                DESCRIBE_SHA,
-                false,
-            )
-            .await;
+            post_pending(&shared, None, pending_result(2, "Required"), secs(1), false).await;
         }
-        assert_eq!(requests(&seen).len(), 1, "asked once");
+        let asked = requests(&seen).into_iter().filter(|(m, _)| m == "PUT");
+        assert_eq!(asked.count(), 1, "asked once");
         let ledger = &shared.hopper.llm_inputs;
         assert!(ledger.route_missing.load(Ordering::Relaxed));
         assert_eq!(ledger.unsupported.load(Ordering::Relaxed), 3);
