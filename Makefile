@@ -130,6 +130,9 @@ quick:
 
 # Same cache policy and verdict checks as scan's server benchmark. Profiling
 # and timing are separate runs: allocator sampling has a measurable cost.
+# Results include a hashed manifest, verdict fingerprints, RSS samples, and
+# per-size-class request latency beside throughput. BENCH_FETCH=all follows
+# what a sample references, so pass none for a corpus of hostile samples.
 SERVER_BENCH_PATH ?= $(HOME)/data/benchmark/realworld-small
 SERVER_BENCH_OUT ?= out/server-bench
 SERVER_BENCH_PORT ?= 49997
@@ -139,12 +142,12 @@ BENCH_FETCH ?= all
 
 .PHONY: server-benchmark server-heap-benchmark
 server-benchmark:
-	SCAN_NO_ANALYSIS_CACHE=1 SCAN_FOLLOW="$(BENCH_FETCH)" SCAN_NO_UPDATE_CHECK=1 \
-	  sh scripts/bench-serve.sh "$(BENCH_BINARY)" "$(SERVER_BENCH_PATH)" \
-	  "$(SERVER_BENCH_OUT)" "$(SERVER_BENCH_PORT)" "$(SERVER_BENCH_WORKERS)"
+	python3 scripts/bench-server.py "$(SERVER_BENCH_PATH)" "$(SERVER_BENCH_OUT)" \
+	  --binary "$(BENCH_BINARY)" --port "$(SERVER_BENCH_PORT)" $(if $(SERVER_BENCH_WORKERS),--workers "$(SERVER_BENCH_WORKERS)") --fetch "$(BENCH_FETCH)"
 
 server-heap-benchmark:
-	BENCH_HEAP=1 $(MAKE) --no-print-directory server-benchmark
+	python3 scripts/bench-server.py "$(SERVER_BENCH_PATH)" "$(SERVER_BENCH_OUT)" \
+	  --binary "$(BENCH_BINARY)" --port "$(SERVER_BENCH_PORT)" $(if $(SERVER_BENCH_WORKERS),--workers "$(SERVER_BENCH_WORKERS)") --fetch "$(BENCH_FETCH)" --heap
 
 # The mock hopper exercises downloads too; --data-dir would bypass the buffers
 # whose residency matters to production. Results include a hashed manifest,

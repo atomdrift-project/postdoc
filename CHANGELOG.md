@@ -2,6 +2,34 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.3.0 (2026-12-23)
+
+### Features
+
+- Analysis moves to the scan 3.3 engine, which analyzes programs fed to interpreters through shell heredocs and here-strings.
+- One hostile rule claiming certainty now blocks files up to 16 KB alone; larger files still need corroboration.
+- Strings hidden by rotating, affine, xorshift and indexed XOR routines are now decoded from Windows binaries.
+- Base64 text XORed with a single byte is now decoded, whatever the byte.
+- JavaScript packed with Dean Edwards' Packer in base 36 or 62 is now unpacked, including inside web pages.
+- Web pages written through a rotating substitution alphabet are now decoded, and the scripts inside them analyzed.
+- NSIS installers that hide `System::Call` code loaders in a data file no longer get away with it.
+
+### Fixes
+
+- Verdicts wait up to 10 seconds for their LLM opinion, so hopper usually gets one post, not two.
+- Version 1.2.0 called itself 1.1.0 in its user agent and metrics; the number is now correct.
+- Go ELF binaries with C code linked in now have their functions placed at the right addresses.
+- Compiled rules cached by an older engine are no longer reused after an upgrade.
+
+### Optimizations
+
+- Large ZIP members are inflated ahead of the scan and hashed as they arrive, so analysis starts sooner.
+- Large ELF binaries now have their strings, structure and functions read in parallel.
+- Go ELF analysis trusts the function table in `pclntab`, instead of rediscovering every function the hard way.
+- Raw-content rules now search each file in one pass instead of six.
+- Syntax-tree queries now run only when a rule asks; the shared walk cost 5-20% more instructions.
+- Imported YARA rules that hash whole files or sections no longer run; they read every byte to find one sample.
+
 ## 1.2.0 (2026-12-22)
 
 ### Features

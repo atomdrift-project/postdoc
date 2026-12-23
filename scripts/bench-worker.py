@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 from pathlib import Path
 import signal
 import subprocess
@@ -19,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from bench_host_memory import read_memory_state
+from bench_host_memory import mac_host_state, read_memory_state
 
 
 def stop(process):
@@ -61,17 +60,7 @@ def mac_memory_state(pid):
                             capture_output=True, text=True, check=False)
     if not result.stdout.strip():
         raise FileNotFoundError(f"worker {pid} exited")
-    rss = int(result.stdout)
-    pressure = int(subprocess.check_output(
-        ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True))
-    pages = subprocess.check_output(["vm_stat"], text=True)
-    page_size_match = re.search(r"page size of (\d+) bytes", pages)
-    if page_size_match is None:
-        raise RuntimeError("vm_stat did not report a page size")
-    page_size = int(page_size_match[1])
-    counters = {key.lower(): int(value) for key, value in re.findall(r"^([\w ]+):\s*(\d+)\.", pages, re.M)}
-    return rss, {"pressure_level": pressure, "page_size": page_size,
-                 **{key: counters[key] for key in ("swapins", "swapouts", "compressions")}}
+    return int(result.stdout), mac_host_state()
 
 
 
@@ -247,12 +236,10 @@ def main():
                             rss = int(status.get("VmRSS", "0 kB").split()[0])
                             peak_kib = max(peak_kib, int(status.get("VmHWM", "0 kB").split()[0]))
                         sample = {"elapsed_s": elapsed, "rss_kib": rss, "peak_kib": peak_kib}
-<<<<<<< HEAD
                         if macos:
                             sample["host"] = mac_final
-=======
-                        sample["swap_kib"] = int(status.get("VmSwap", "0 kB").split()[0])
->>>>>>> 3df848c (perf experiments)
+                        else:
+                            sample["swap_kib"] = int(status.get("VmSwap", "0 kB").split()[0])
                         if group:
                             sample["cgroup"] = cgroup_sample(group)
                             sample["host"] = host_load()

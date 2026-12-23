@@ -159,11 +159,56 @@ Use worker-heap-benchmark with a distinct output directory to collect sampled
 heap profiles. Sampling changes timing: never compare a profiled run's wall
 time against an unprofiled run. Profiles are stored under output/heap, on disk.
 
-HTTP server benchmarks are also available as server-benchmark and
-server-heap-benchmark, configured with SERVER_BENCH_PATH, SERVER_BENCH_OUT,
-SERVER_BENCH_WORKERS, SERVER_BENCH_PORT, and BENCH_BINARY. They use the v1 raw
-upload protocol and accept its NDJSON progress stream. They do not exercise
-the worker's hopper download/prefetch path.
+Server benchmark (HTTP upload, analysis, and the full-result response):
+
+  make server-benchmark SERVER_BENCH_PATH=/var/tmp/triage BENCH_FETCH=none \
+    SERVER_BENCH_OUT=out/server-before BENCH_BINARY=/path/to/baseline
+
+The harness starts `postdoc serve` with no hopper, LLM, or metrics push, and
+uploads each distinct file once over the v1 raw upload protocol, reading its
+NDJSON progress stream through to the full result. It runs on Linux and macOS
+and does not exercise the worker's hopper download/prefetch path. Each output
+directory must be new. SERVER_BENCH_WORKERS overrides the server's slot count
+and SERVER_BENCH_PORT its port. BENCH_FETCH defaults to all, which follows
+the dependencies and URLs a sample names: use none for hostile corpora and
+for repeatable timing. Rules and models are whatever the binary resolves. Pin
+them with SCAN_FEED or CLEAVE_TRAITS_DIR and SCAN_MODELS_DIR, and check that
+traits_commit and model_commit in stats-before.json match between runs.
+
+The harness runs one client per slot unless --clients says otherwise. The
+server still refuses a big upload (over 8 MiB in scan 3.2) with 429 while
+every whale slot is taken (whale_slots.max in stats-before.json), expecting a
+router to place it on another host. The harness sends each refused upload again
+after the concurrent pass, no more at a time than the lane holds.
+summary.json counts them as deferred and requests.json marks them with
+attempts: 2. Their latency is the admitted attempt alone, on a server with
+no small work beside it, and wall_s covers both passes. A corpus of large
+files is therefore timed mostly one whale at a time on a small host.
+
+One untimed upload of the smallest file precedes the batch, because a server
+loads its rules on the first analysis; summary.json reports it as warmup.
+latency is each request's time from opening the connection to the last byte
+of the result: mean and nearest-rank p50/p95/p99/max, by the mock hopper's
+size classes. With a client per slot that is service time on a full server,
+not on an idle one. throughput_jps and throughput_mib_s cover the analyzed
+uploads over wall_s, the first request to the last answer.
+
+peak_rss_mib is the kernel's high-water mark for the largest process the
+harness reaped: the server, unless one of its helpers grew larger.
+sampled_peak_rss_mib is the server alone and sampled_peak_tree_rss_mib adds
+its helper processes, both from the twice-a-second samples in memory.jsonl,
+which can miss a spike. Shared pages are counted in each process. On macOS
+the run stops at critical memory pressure, and summary.json keeps the swap
+and compressor counters from its start and end.
+
+A refusal, such as an unsupported or invalid input, is an outcome: it is
+counted in summary.json and its body is saved under failures/. A request the
+server did not answer (a transport error, 429, 5xx, or a stream cut short)
+fails the run, which writes failure.json and no summary. requests.json holds
+every request's status, outcome, start offset and latency. Compare
+fingerprint.json and fingerprint-content.json before accepting a timing or
+memory difference. server-heap-benchmark adds allocation sampling, with
+profiles under output/heap; never compare its timing with an unprofiled run.
 
 Deterministic graft fixture
 

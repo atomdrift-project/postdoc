@@ -6,6 +6,8 @@ estimate by half, and caps the credit at 64 GiB. Raw MemAvailable stays visible.
 """
 
 from pathlib import Path
+import re
+import subprocess
 
 GIB = 1024**3
 GUARD_POLICY = "openzfs-half64-reserve16-emergency4-v1"
@@ -54,6 +56,19 @@ def read_memory_state():
     except OSError:
         return memory_state(meminfo)
     return memory_state(meminfo, arcstats, percent)
+
+
+def mac_host_state():
+    """macOS memory pressure (4 is critical) and cumulative swap/compressor counters."""
+    pressure = int(subprocess.check_output(
+        ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True))
+    pages = subprocess.check_output(["vm_stat"], text=True)
+    page_size_match = re.search(r"page size of (\d+) bytes", pages)
+    if page_size_match is None:
+        raise RuntimeError("vm_stat did not report a page size")
+    counters = {key.lower(): int(value) for key, value in re.findall(r"^([\w ]+):\s*(\d+)\.", pages, re.M)}
+    return {"pressure_level": pressure, "page_size": int(page_size_match[1]),
+            **{key: counters[key] for key in ("swapins", "swapouts", "compressions")}}
 
 
 def require_headroom(state, minimum_gib=16):
