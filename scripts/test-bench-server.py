@@ -54,18 +54,19 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(bench.refusal(401, {"error": "unauthorized"}), "http_401")
 
 
-class TreeRssTests(unittest.TestCase):
-    TABLE = "    1     0   10\n  100     1  500\n  101   100   40\n  102   101    2\n  200     1  900\n"
+class ProcessUsageTests(unittest.TestCase):
+    TABLE = ("    1     0   10   0:00.01\n  100     1  500   2:03.50\n  101   100   40   0:01.00\n"
+             "  102   101    2   0:00.00\n  200     1  900 1-02:03:04\n")
 
     def test_tree_follows_parents_not_process_groups(self):
-        self.assertEqual(bench.tree_rss_kib(self.TABLE, 100), (500, 542))
+        self.assertEqual(bench.process_usage(self.TABLE, 100), (500, 542, 123.5))
 
-    def test_leaf_is_its_own_tree(self):
-        self.assertEqual(bench.tree_rss_kib(self.TABLE, 200), (900, 900))
+    def test_linux_cpu_time_counts_days_and_hours(self):
+        self.assertEqual(bench.process_usage(self.TABLE, 200), (900, 900, 86400 + 2 * 3600 + 3 * 60 + 4))
 
     def test_missing_process_is_an_error(self):
         with self.assertRaises(ProcessLookupError):
-            bench.tree_rss_kib(self.TABLE, 999)
+            bench.process_usage(self.TABLE, 999)
 
 
 if __name__ == "__main__":

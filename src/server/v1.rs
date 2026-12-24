@@ -493,12 +493,10 @@ async fn read_body(
     if declared > limit as u64 {
         return Err(too_large());
     }
-    // Sized once from the declared length (bounded by `limit` just above):
-    // grown from empty, a 600 MiB upload doubled into a 1 GiB buffer, copying
-    // as it went and holding the slack until the bytes were staged.
-    let mut buf = bytes::BytesMut::with_capacity(usize::try_from(declared).unwrap_or(0));
+    let mut buffered = super::body::Buffered::new(usize::try_from(declared).unwrap_or(0));
     let mut stream = body.into_data_stream();
     let mut digest = Sha256::new();
+    let mut len = 0_usize;
     loop {
         let next = std::future::poll_fn(|cx| {
             futures_core::Stream::poll_next(std::pin::Pin::new(&mut stream), cx)
@@ -513,13 +511,24 @@ async fn read_body(
             tracing::warn!(error = %e, "request body could not be read");
             ApiError::bad_request("unreadable_body", "The request body could not be read.")
         })?;
-        if buf.len().saturating_add(chunk.len()) > limit {
+        len = len.saturating_add(chunk.len());
+        if len > limit {
             return Err(too_large());
         }
         digest.update(&chunk);
-        buf.extend_from_slice(&chunk);
+        buffered.push(&chunk).map_err(unbuffered)?;
     }
-    Ok((buf.freeze(), crate::worker::hex(&digest.finalize())))
+    let bytes = buffered.finish().map_err(unbuffered)?;
+    Ok((bytes, crate::worker::hex(&digest.finalize())))
+}
+
+fn unbuffered(error: std::io::Error) -> ApiError {
+    tracing::error!(%error, "request body could not be spooled to disk");
+    ApiError::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "body_not_buffered",
+        "The request body could not be buffered.",
+    )
 }
 
 /// Analyze the bytes a caller sent, rather than a package they named.

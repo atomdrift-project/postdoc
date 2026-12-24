@@ -47,17 +47,18 @@ def stop(process):
         process.wait()
 
 
-def tree_rss_kib(table, root):
-    """RSS of one process, and of it with its descendants, from `ps -axo pid=,ppid=,rss=`.
+def process_usage(table, root):
+    """One process's RSS, its RSS with its descendants, and its CPU seconds.
 
-    Helpers run in process groups of their own, so the tree follows parents.
-    Pages shared between processes are counted in each.
+    `table` is the output of `ps -axo pid=,ppid=,rss=,time=`. Helpers run in
+    process groups of their own, so the tree follows parents. Pages shared
+    between processes are counted in each.
     """
-    rss, children = {}, {}
+    rss, cpu, children = {}, {}, {}
     for line in table.splitlines():
-        pid, parent, kib = map(int, line.split())
-        rss[pid] = kib
-        children.setdefault(parent, []).append(pid)
+        pid, parent, kib, spent = line.split()
+        rss[int(pid)], cpu[int(pid)] = int(kib), spent
+        children.setdefault(int(parent), []).append(int(pid))
     if root not in rss:
         raise ProcessLookupError(f"process {root} exited")
     total, pending = 0, [root]
@@ -65,7 +66,12 @@ def tree_rss_kib(table, root):
         pid = pending.pop()
         total += rss[pid]
         pending.extend(children.get(pid, ()))
-    return rss[root], total
+    # macOS prints minutes:seconds, Linux [days-]hours:minutes:seconds.
+    days, _, clock = cpu[root].rpartition("-")
+    seconds = 0.0
+    for field in clock.split(":"):
+        seconds = seconds * 60 + float(field)
+    return rss[root], total, seconds + int(days or 0) * 86400
 
 
 def refusal(status, last):
@@ -165,6 +171,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--max-rss-gb", type=int, default=0,
                         help="server admission setting; use the same value for both runs")
+    parser.add_argument("--allocator-config", default="",
+                        help="jemalloc options for allocator tuning experiments")
     parser.add_argument("--heap", action="store_true")
     args = parser.parse_args()
     macos = platform.system() == "Darwin"
@@ -206,17 +214,19 @@ def main():
         env.pop(name, None)
     # The server pushes metrics to the fleet's receiver unless told not to.
     env.update(SCAN_NO_ANALYSIS_CACHE="1", SCAN_NO_UPDATE_CHECK="1", SCAN_FOLLOW=args.fetch,
-               OTEL_METRICS_EXPORTER="none", _RJEM_MALLOC_CONF="prof:false",
+               OTEL_METRICS_EXPORTER="none",
                TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+    allocator = args.allocator_config.rstrip(",") + "," if args.allocator_config else ""
+    env["_RJEM_MALLOC_CONF"] = allocator + "prof:false"
     if args.heap:
         (output / "heap").mkdir()
-        env["_RJEM_MALLOC_CONF"] = f"prof:true,prof_active:true,prof_final:true,lg_prof_interval:30,prof_prefix:{output}/heap/jeprof"
+        env["_RJEM_MALLOC_CONF"] = allocator + f"prof:true,prof_active:true,prof_final:true,lg_prof_interval:30,prof_prefix:{output}/heap/jeprof"
     with args.binary.open("rb") as stream:
         binary_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     (output / "config.json").write_text(json.dumps({
         "binary": str(args.binary.resolve()), "binary_sha256": binary_sha,
         "workers": args.workers, "clients": args.clients, "max_rss_gb": args.max_rss_gb,
-        "fetch": args.fetch, "heap_sampling": args.heap,
+        "fetch": args.fetch, "heap_sampling": args.heap, "allocator_config": args.allocator_config,
         "host": {"platform": platform.platform(), "logical_cpus": os.cpu_count()},
         "env": {name: value for name, value in sorted(env.items())
                 if name.startswith(("SCAN_", "CLEAVE_", "POSTDOC_", "RAYON_", "XDG_CACHE", "_RJEM_"))
@@ -230,6 +240,7 @@ def main():
     server = executor = None
     rows = []
     rss_kib = peak_kib = peak_tree_kib = 0
+    cpu_s = 0.0
     mac_start = mac_final = None
     mac_pressure = 0
     launched = time.monotonic()
@@ -261,17 +272,18 @@ def main():
         with (output / "memory.jsonl").open("w") as memory:
             def sample():
                 """Record the server's memory, or raise once the run cannot go on."""
-                nonlocal rss_kib, peak_kib, peak_tree_kib, mac_start, mac_final, mac_pressure
+                nonlocal rss_kib, cpu_s, peak_kib, peak_tree_kib, mac_start, mac_final, mac_pressure
                 elapsed = time.monotonic() - origin
                 if server.poll() is not None:
                     raise RuntimeError(f"server exited {server.returncode}; see server.log")
                 if elapsed > args.timeout:
                     raise TimeoutError(f"benchmark exceeded {args.timeout}s")
-                table = subprocess.run(["ps", "-axo", "pid=,ppid=,rss="],
+                table = subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,time="],
                                        capture_output=True, text=True, check=True).stdout
-                rss_kib, tree = tree_rss_kib(table, server.pid)
+                rss_kib, tree, cpu_s = process_usage(table, server.pid)
                 peak_kib, peak_tree_kib = max(peak_kib, rss_kib), max(peak_tree_kib, tree)
-                record = {"elapsed_s": round(elapsed, 3), "rss_kib": rss_kib, "tree_rss_kib": tree}
+                record = {"elapsed_s": round(elapsed, 3), "rss_kib": rss_kib, "tree_rss_kib": tree,
+                          "cpu_s": cpu_s}
                 if macos:
                     mac_final = mac_host_state()
                     mac_start = mac_start or mac_final
@@ -340,6 +352,7 @@ def main():
             "sampled_peak_rss_mib": round(peak_kib / 1024, 1),
             "sampled_peak_tree_rss_mib": round(peak_tree_kib / 1024, 1),
             "rss_after_mib": round(rss_kib / 1024, 1),
+            "cpu_s": round(cpu_s, 1),
             "heap_sampling": args.heap,
         }
         if mac_start:

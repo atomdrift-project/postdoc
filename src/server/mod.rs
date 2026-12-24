@@ -24,6 +24,7 @@ mod access;
 mod acl;
 mod analyze;
 mod appeal;
+mod body;
 mod corpus;
 mod diag;
 mod error;
@@ -574,9 +575,18 @@ impl RequestGuard {
                     .store(scan::thread_dump::os_thread_id(), Ordering::Relaxed);
             }
             let result = work();
-            // A long-lived server returns its thread-local caches now and then.
-            if id.is_multiple_of(100) {
+            // The regex caches hold what earlier requests compiled, a
+            // gigabyte and more after a few script-heavy packages. They go
+            // when this was the last analysis running, so the next upload
+            // starts without them, and now and then on a server that is
+            // never idle. Compiling again what a request needs is cheap:
+            // five packages took 60.4 s between them with the caches
+            // cleared after every one, 60.3 s without.
+            if id.is_multiple_of(100) || state.in_flight.len() <= 1 {
                 cleave::clear_all_thread_caches();
+                let reclaimed_mb = cleave::memory_tracker::purge_jemalloc()
+                    .map(|purge| purge.reclaimed / (1024 * 1024));
+                tracing::debug!(request_id = id, reclaimed_mb, "regex caches cleared");
             }
             result
         });
@@ -1721,6 +1731,25 @@ pub(crate) async fn run(config: ServerConfig) -> anyhow::Result<()> {
     .await;
 
     state.drain().await;
+    // End-of-run engine attribution, as the worker logs at its drain: per-rule
+    // evaluation time under CLEAVE_TRAIT_TIMING=1, phase and raw-gate stats
+    // under CLEAVE_PHASE_STATS=1, regex store churn.
+    cleave::log_scan_stats();
+    // What the process still holds with nothing in flight: live heap against
+    // resident pages, and the engine's regex state, which is most of it.
+    let heap = cleave::memory_tracker::jemalloc_stats();
+    let (regex_scratch_bytes, _) = cleave::regex_scratch_usage();
+    let [regex_str, regex_raw] = cleave::regex_store_usage();
+    tracing::info!(
+        rss_mb = cleave::memory_tracker::current_rss().map(|rss| rss >> 20),
+        jemalloc_allocated_mb = heap.as_ref().map(|heap| heap.allocated >> 20),
+        jemalloc_active_mb = heap.as_ref().map(|heap| heap.active >> 20),
+        jemalloc_resident_mb = heap.as_ref().map(|heap| heap.resident >> 20),
+        regex_scratch_mb = regex_scratch_bytes >> 20,
+        regex_str_mb = regex_str.1 >> 20,
+        regex_raw_mb = regex_raw.1 >> 20,
+        "memory at shutdown"
+    );
     tracing::info!("server shut down");
     Ok(())
 }
