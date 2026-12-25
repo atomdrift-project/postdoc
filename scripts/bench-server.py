@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the HTTP server's request latency, throughput, and peak memory.
 
-Every distinct file in a dataset is uploaded to /v1/analyze?full=1&force=1 by
+Every distinct file in a dataset is uploaded to /v1/analyze?full=1&reanalyze=1 by
 a client per analysis slot, with analysis-result caches off. An upload refused
 for capacity is sent again once the rest are answered, no more at a time than
 the whale lane holds. No hopper, LLM, or metrics receiver is contacted.
@@ -113,7 +113,7 @@ def upload(port, token, root, row, responses, timeout, origin):
     status, outcome = 0, None
     try:
         with (root / row["path"]).open("rb") as body:
-            connection.request("POST", "/v1/analyze?full=1&force=1", body=body, headers={
+            connection.request("POST", "/v1/analyze?full=1&reanalyze=1", body=body, headers={
                 "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
                 "Content-Length": str(row["bytes"]), "X-Filename": Path(row["path"]).name})
         response = connection.getresponse()

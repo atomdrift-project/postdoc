@@ -134,7 +134,7 @@ find "$dataset" -type f -print0 |
                 -H "Content-Type: application/octet-stream" \
                 -H "X-Filename: $(basename "$file")" \
                 --data-binary "@$file" \
-                "$url/v1/analyze?full=1&force=1"
+                "$url/v1/analyze?full=1&reanalyze=1"
         ) || {
             printf "%s\n" "000" >"$body.status"
             exit 1

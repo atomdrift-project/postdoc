@@ -186,6 +186,7 @@ What is known about an artifact, as a decision. Never analyzes.
     GET /v1/lookup?sha256=<64hex>
     GET /v1/lookup?purl=a&purl=b          up to 50 per URL
     GET /v1/lookup?purl=<p>&level=4
+    GET /v1/lookup?sha256=<64hex>&full=1  the full result, for one artifact
 
 Answers from this worker's own index first. On a miss it defers to the
 corpus — hopper's `/v1/lookup` on `--hopper`, falling back to
@@ -283,7 +284,7 @@ Analyze a package and answer with a decision.
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&level=4
     POST /v1/analyze?url=https://example.com/app.tgz
     POST /v1/analyze?sha256=<64hex>&refresh=1
-    POST /v1/analyze?purl=pkg:npm/evil@1.0.0&force=1
+    POST /v1/analyze?purl=pkg:npm/evil@1.0.0&reanalyze=1
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&follow=none
     POST /v1/analyze?purl=pkg:npm/evil@1.0.0&follow=dependencies,references
     POST /v1/analyze                  <the artifact as the body>
@@ -292,16 +293,16 @@ A named package is looked up before anything is analyzed, exactly the way
 `GET /v1/lookup` resolves it — same normalization, same index-then-corpus order,
 same budget. A verdict already held is returned immediately and costs no
 analysis slot; `unanalyzed` and `unavailable` are not verdicts, so both fall
-through and run. Pass `force=1` to analyze regardless of what is already known,
+through and run. Pass `reanalyze=1` to analyze regardless of what is already known,
 which is what to use after an engine upgrade.
 
 `full=1` answers with the full result instead of the decision: the version 8
 body postdoc uploads to hopper, without the worker name, and with the
 ClamAV, malcontent and GuardDog opinions under `scanners` when the server runs them
-(see [JSON.md](JSON.md)), as `application/x-ndjson`. Only an analysis
-produces one, and the server keeps none, so `full=1` skips every answer from
-a stored verdict: it always runs an analysis and takes a slot. The analysis
-cache usually makes a repeat cheap. It streams like a decision: progress
+(see [JSON.md](JSON.md)), as `application/x-ndjson`. It does not ask for a new
+analysis: a verdict already held is answered with the full result hopper holds
+for those bytes, and an analysis runs only when hopper has none. Add
+`reanalyze=1` to insist on one. It streams like a decision: progress
 frames while the run goes on, then the result's lines, which end the stream.
 Read until a line carries `"v":8`; that line and every one after it are the
 result.
@@ -317,14 +318,14 @@ naming a category the server does not follow is a `400 follow_not_allowed`.
 The server's depth, size, and fan-out limits still apply.
 
 A request under any policy may be answered from a verdict already held, and
-every analysis is filed whatever policy produced it. Pass `force=1` to analyze
+every analysis is filed whatever policy produced it. Pass `reanalyze=1` to analyze
 under exactly the requested policy. Requests under different policies never
 share an in-flight analysis. `X-Scan-Follow` names the policy an analysis ran
 under.
 
 Any non-empty body is the artifact itself, whatever its content type, analyzed
 in memory under the digest of its bytes. A verdict already held for that digest
-answers immediately; `force=1` analyzes anyway. Two callers uploading one
+answers immediately; `reanalyze=1` analyzes anyway. Two callers uploading one
 artifact share a single analysis. `X-Filename` names the upload so cleave can
 type it by extension; without one it is typed by content. The upload is bounded
 by `--max-size-mb`.

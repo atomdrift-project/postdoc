@@ -170,7 +170,10 @@ unused route is attack surface with nobody watching it. Metrics still reach
 **`/v1` is scan's.** It is scan's contract and postdoc follows it: the same
 decision on `/v1/lookup` and `/v1/analyze`, and on `/v1/analyze?full=1` the
 full result, the version 8 body without the worker name, streamed like a
-decision: progress frames, then the body's lines. Beamline's `isFullEnvelope` still
+decision: progress frames, then the body's lines. `full=1` does not ask for an
+analysis: a verdict already held is answered with the full result hopper holds
+(`GET /v1/files/{sha256}/result`), on `/v1/lookup` too, and `reanalyze=1` is how a
+caller insists on a new run. Beamline's `isFullEnvelope` still
 tests for the old `{ml, llm, raw}` envelope and needs to read the version 8
 body instead.
 

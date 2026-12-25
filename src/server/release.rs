@@ -258,12 +258,14 @@ pub(super) async fn held(
 }
 
 /// `ask` answered as `/v1/lookup` answers it, every package's answer with
-/// the files of its release.
+/// the files of its release. With `full`, one artifact is answered with the
+/// full result hopper holds for it, or the decision when it holds none.
 pub(super) async fn lookup(
     ask: Ask,
     corpus: Option<&Arc<Corpus>>,
     budget: FprSelection,
     fresh: bool,
+    full: bool,
 ) -> Response {
     let (keys, one) = match &ask {
         Ask::One(key) => (vec![key.clone()], true),
@@ -275,6 +277,13 @@ pub(super) async fn lookup(
         Answer::Many(rows) => rows,
     };
     let mut rows = with_files(corpus, keys, decided, budget, fresh).await;
+    if full
+        && let [row] = rows.as_slice()
+        && let Some(resp) =
+            super::v1::held_full(corpus.map(|corpus| corpus.as_ref()), row, fresh).await
+    {
+        return resp;
+    }
     let mut resp = match (one, rows.pop()) {
         (true, Some(row)) => Json(row).into_response(),
         (_, last) => {

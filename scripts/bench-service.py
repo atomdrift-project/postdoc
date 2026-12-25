@@ -79,7 +79,7 @@ def upload(port, root, row, output, timeout):
     started = time.monotonic()
     try:
         with (root / row["path"]).open("rb") as body:
-            connection.request("POST", "/v1/analyze?full=1&force=1", body=body,
+            connection.request("POST", "/v1/analyze?full=1&reanalyze=1", body=body,
                                headers={**AUTH, "Content-Type": "application/octet-stream",
                                         "Content-Length": str(row["bytes"]),
                                         "X-Filename": Path(row["path"]).name})
