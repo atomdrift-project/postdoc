@@ -2,6 +2,26 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.4.0 (2026-12-24)
+
+### Features
+
+- Analysis moves to the scan 3.4 engine, which takes patches apart and analyzes each changed file in its own language.
+- Commands in `SKILL.md` and other AI agent instructions are now followed, because agents run whatever they read.
+- Lookups with `full=1` now return the whole report hopper holds, one artifact per request.
+- The `reanalyze=1` parameter demands a new analysis; the old name, force, still works.
+
+### Fixes
+
+- Breaking: analyze requests with `full=1` return the report hopper already holds, and analyze only without one.
+- A malicious script could pass as benign merely because it sat inside an archive; the graver reading now stands.
+
+### Optimizations
+
+- Uploads of 64 MB and up now wait on disk, instead of sitting in memory for the whole analysis.
+- Idle servers now give back their regex caches, which could hold over a gigabyte.
+- Large archives no longer wait on one slow file; the next batch starts while it finishes.
+
 ## 1.3.0 (2026-12-23)
 
 ### Features
