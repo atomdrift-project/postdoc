@@ -135,6 +135,8 @@ tree-sitter = "0.28"
 # `links = "tree-sitter-language"` permits exactly one copy in the graph.
 # Keep in lockstep with the siblings; remove when a release lands.
 [patch.crates-io]
+# Inherited from a sibling by update-deps: [patch] applies only in the root.
+xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
 # Avoid allocating placeholder objects for undefined YARA-X lookups.
 yara-x = { git = "https://github.com/tstromberg/yara-x", branch = "perf" }
 # Inherited from a sibling by update-deps: [patch] applies only in the root.
