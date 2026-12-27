@@ -195,7 +195,7 @@ pub(super) fn observe(
     preparation: Preparation,
     analysis: Analysis<'_>,
     input: Input<'_>,
-    current: (&cleave::AnalysisReport, i64),
+    current: (cleave::diff::DiffInput, i64),
     result: &mut ScanResult,
 ) -> Option<Refresh> {
     match compare(shared, preparation, analysis, input, current, result) {
@@ -212,7 +212,7 @@ fn compare(
     mut preparation: Preparation,
     mut analysis: Analysis<'_>,
     input: Input<'_>,
-    current: (&cleave::AnalysisReport, i64),
+    current: (cleave::diff::DiffInput, i64),
     result: &mut ScanResult,
 ) -> Result<Option<Refresh>> {
     let (report, revision) = current;
@@ -248,7 +248,7 @@ fn compare(
         return Ok(None);
     }
     anyhow::ensure!(
-        report.target.sha256 == result.sha256,
+        report.sha256() == result.sha256,
         "current analysis digest changed"
     );
 
@@ -354,13 +354,14 @@ fn compare(
             }
         }
     } else {
+        drop(old);
         None
     };
     check_revision()?;
     mark("drift:opinion");
     if check_cancelled(cancel).is_ok() {
         let measured = scan::drift::record_measured(
-            change,
+            &change,
             &baseline.sha256,
             result.size_bytes,
             Analysis {

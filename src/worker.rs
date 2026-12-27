@@ -4365,15 +4365,15 @@ async fn run_job(
             let mut report = None;
             let current = scan::analysis::Analysis {
                 cpu_lease,
-                retain_report: baseline.as_ref().map(|_| &mut report),
+                retain_diff: baseline.as_ref().map(|_| &mut report),
                 ..analysis()
             };
             let scanned = |result: Result<scan::engine::ScanResult>,
                            input: Input<'_>,
-                           report: Option<cleave::AnalysisReport>| {
+                           report: Option<cleave::diff::DiffInput>| {
                 let mut result = result?;
                 shared.scanners.run(&mut result, input);
-                let refresh = baseline.zip(revision).zip(report.as_ref()).and_then(
+                let refresh = baseline.zip(revision).zip(report).and_then(
                     |((baseline, revision), report)| {
                         drift::observe(
                             &shared,
