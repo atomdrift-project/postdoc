@@ -24,6 +24,7 @@ use scan::analysis::{Analysis, ModelResources, RequestPhase, Timeline};
 use scan::engine::{HopperRoute, ScanResult};
 use scan::model::{Classification, FprSelection, Level};
 use scan::server::locate::{Answer, Ask, Key, Reached};
+use scan::server::release::names_release;
 use scan::upload::{Origin, Uploader};
 
 /// Request-scoped traversal and storage behavior.
@@ -835,15 +836,6 @@ fn classify_purl<'a>(
         "release judged by its worst file"
     );
     Ok(worst)
-}
-
-/// Whether `purl` names a whole release rather than one file of it: no
-/// qualifier or subpath of it selects bytes within the release. The same
-/// test the verdict index applies before it lets a verdict answer for a
-/// release.
-pub(super) fn names_release(purl: &str) -> bool {
-    fletch::purl::normalize(purl)
-        .is_some_and(|full| fletch::purl::identity(purl).is_some_and(|bare| bare == full))
 }
 
 /// The listed sha256 digests of the release's other files that already have

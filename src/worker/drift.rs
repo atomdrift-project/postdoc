@@ -19,24 +19,30 @@ use super::{
     read_capped,
 };
 
-const BASELINE_MAX_AGE: i64 = 48 * 60 * 60;
+const BASELINE_MAX_AGE: u64 = 48 * 60 * 60;
 
 #[derive(Default, serde::Deserialize)]
-struct ScanStamp {
+struct BaselineArtifact {
     sha256: String,
     size: u64,
-    ruleset: String,
-    confirmed_at: Option<i64>,
+    traits_version: Option<String>,
+    analyzed_at: Option<String>,
     held: bool,
+    has_result: bool,
 }
 
-impl ScanStamp {
-    fn reusable(&self, ruleset: &str, now: i64) -> bool {
-        !self.ruleset.is_empty()
-            && (self.ruleset == ruleset
+impl BaselineArtifact {
+    fn reusable(&self, ruleset: &str, now: u64) -> bool {
+        self.has_result
+            && (self.traits_version.as_deref() == Some(ruleset)
                 || self
-                    .confirmed_at
-                    .is_some_and(|at| (0..=BASELINE_MAX_AGE).contains(&now.saturating_sub(at))))
+                    .analyzed_at
+                    .as_deref()
+                    .and_then(scan::corpus_precheck::parse_rfc3339_epoch)
+                    .is_some_and(|at| {
+                        now.checked_sub(at)
+                            .is_some_and(|age| age <= BASELINE_MAX_AGE)
+                    }))
     }
 }
 
@@ -46,7 +52,7 @@ struct Baseline {
     locator: String,
     sha256: String,
     url: String,
-    stamp: Option<ScanStamp>,
+    stamp: Option<BaselineArtifact>,
     current_purl: String,
 }
 
@@ -89,11 +95,11 @@ pub(super) fn start(
                 return Ok(None);
             }
             let result = match checksum {
-                Some(sha256) => shared.hopper.drift_baseline_stamp(sha256).await,
+                Some(sha256) => shared.hopper.drift_artifact_by_digest(sha256).await,
                 None => {
                     shared
                         .hopper
-                        .drift_stamp(&[("purl", &locator), ("filename", &candidate.file_name)])
+                        .drift_artifact(&[("purl", &locator), ("file_name", &candidate.file_name)])
                         .await
                 }
             };
@@ -157,7 +163,11 @@ pub(super) fn start(
         if refresh {
             baseline.stamp = stamp.filter(|found| found.sha256 == baseline.sha256);
             if baseline.stamp.is_none() {
-                match shared.hopper.drift_baseline_stamp(&baseline.sha256).await {
+                match shared
+                    .hopper
+                    .drift_artifact_by_digest(&baseline.sha256)
+                    .await
+                {
                     Ok(found) => baseline.stamp = Some(found),
                     // An unavailable stamp still permits the local comparison.
                     // It should not turn a Hopper outage into redundant uploads.
@@ -171,7 +181,11 @@ pub(super) fn start(
     })))
 }
 
-async fn from_hopper(shared: &WorkerShared, stamp: &ScanStamp, name: &str) -> Result<Staged> {
+async fn from_hopper(
+    shared: &WorkerShared,
+    stamp: &BaselineArtifact,
+    name: &str,
+) -> Result<Staged> {
     let reservation = SpoolReservation::new(&shared.spool, stamp.size)?;
     let staged = shared
         .hopper
@@ -306,7 +320,7 @@ fn compare(
         old.target.sha256 == baseline.sha256,
         "baseline analysis digest changed"
     );
-    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let needs_refresh = baseline
         .stamp
         .as_ref()
@@ -431,12 +445,12 @@ impl Refresh {
 }
 
 impl Hopper {
-    async fn drift_baseline_stamp(&self, sha: &str) -> Result<ScanStamp> {
+    async fn drift_artifact_by_digest(&self, sha: &str) -> Result<BaselineArtifact> {
         anyhow::ensure!(
             super::sha256_from_hex(sha).is_some(),
             "invalid baseline digest"
         );
-        let mut stamp = self.drift_stamp(&[("sha256", sha)]).await?;
+        let mut stamp = self.drift_artifact(&[("sha256", sha)]).await?;
         if stamp.sha256.is_empty() {
             stamp.sha256 = sha.to_owned();
         }
@@ -444,11 +458,11 @@ impl Hopper {
         Ok(stamp)
     }
 
-    async fn drift_stamp(&self, query: &[(&str, &str)]) -> Result<ScanStamp> {
+    async fn drift_artifact(&self, query: &[(&str, &str)]) -> Result<BaselineArtifact> {
         let response = self
-            .get(self.url(["v1", "scan-stamp"]))
+            .get(self.url(["v1", "lookup"]))
             .query(query)
-            .query(&[("fresh", "1")])
+            .query(&[("artifact", "1")])
             .timeout(Duration::from_secs(3))
             .send()
             .await?;
@@ -459,7 +473,7 @@ impl Hopper {
                 error["error"]["code"] == "unknown_artifact",
                 "scan stamp endpoint unavailable"
             );
-            return Ok(ScanStamp::default());
+            return Ok(BaselineArtifact::default());
         }
         let body = read_capped(response.error_for_status()?, 4096).await?;
         Ok(serde_json::from_slice(&body)?)
@@ -606,18 +620,20 @@ mod tests {
 
     #[test]
     fn baseline_reuse_accepts_same_rules_or_a_recent_confirmation() {
-        let now = 1_000_000;
-        let mut stamp = ScanStamp {
-            ruleset: "baseline".into(),
-            confirmed_at: Some(now - BASELINE_MAX_AGE),
-            ..ScanStamp::default()
+        let mut stamp = BaselineArtifact {
+            traits_version: Some("baseline".into()),
+            analyzed_at: Some("2026-12-01T00:00:00Z".into()),
+            has_result: true,
+            ..BaselineArtifact::default()
         };
+        let now =
+            scan::corpus_precheck::parse_rfc3339_epoch("2026-12-03T00:00:00Z").expect("test time");
         assert!(stamp.reusable("current", now));
         assert!(!stamp.reusable("current", now + 1));
         assert!(stamp.reusable("baseline", now + 1));
-        stamp.confirmed_at = None;
+        stamp.analyzed_at = None;
         assert!(!stamp.reusable("current", now));
-        assert!(!ScanStamp::default().reusable("current", now));
+        assert!(!BaselineArtifact::default().reusable("current", now));
     }
 
     #[test]
