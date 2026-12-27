@@ -37,15 +37,12 @@ serde_json = { version = "1", features = ["raw_value"] }
 # resolved commits stay pinned in Cargo.lock and `cargo update` advances them.
 # See the [patch] block below for developing against sibling checkouts.
 #
-# `default-features = false` drops cleave's jemalloc default, matching ../scan
-# and ../isomer: postdoc's binary owns its own allocator choice, and a library
+# `default-features = false` drops cleave's jemalloc default.
+# postdoc's binary owns its own allocator choice, and a library
 # has no business picking one for it.
 cleave = { git = "https://github.com/atomdrift-project/cleave.git", default-features = false }
-# Lib name `scan`, package name `atomdrift-scan` — the same split ../isomer
-# relies on. Supplies the model, the trait floor, and the interpreter.
+# Scan supplies the model, the trait floor, and both interpreters.
 atomdrift-scan = { git = "https://github.com/atomdrift-project/scan.git" }
-# The differential judge.
-isomer = { git = "https://github.com/atomdrift-project/isomer.git" }
 
 # The binary's own needs: argument parsing, the async runtime the worker loop
 # runs on, and the subscriber that gives the analysis stack's `tracing` output
@@ -122,7 +119,7 @@ tikv-jemalloc-sys = "0.7"
 # "tree-sitter-language"` makes divergence a loud resolve error.
 tree-sitter = "0.28"
 
-# Mirrors the patch sections in ../cleave, ../scan and ../isomer. A [patch]
+# Mirrors the patch sections in ../cleave and ../scan. A [patch]
 # applies only from the root manifest, so every crate that can be a root has
 # to carry its own copy — postdoc is a root, so this is not optional and not
 # duplication that can be factored out. tree-sitter 0.28 is unpublished
@@ -159,7 +156,7 @@ lto = "thin"
 codegen-units = 16
 
 # Optimized but un-LTO'd: `make quick` builds then immediately runs the binary,
-# and fat LTO's link time dominates that loop. Mirrors ../scan and ../isomer.
+# and fat LTO's link time dominates that loop. Mirrors ../scan.
 [profile.quick]
 inherits = "release"
 lto = false
@@ -179,7 +176,7 @@ opt-level = 1
 # Mirrors ../scan's [workspace.lints], plus `unsafe_code = "deny"` — postdoc
 # coordinates other crates' analyses and has no reason to write any unsafe at
 # all, so it forbids the block outright rather than only policing
-# unsafe_op_in_unsafe_fn. Keep in sync with ../scan and ../isomer; a lint that
+# unsafe_op_in_unsafe_fn. Keep in sync with ../scan; a lint that
 # fires there should fire here.
 [lints.rust]
 unsafe_code = "deny"

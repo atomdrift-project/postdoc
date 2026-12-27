@@ -24,38 +24,26 @@ what is listed here.
 
 ## The drift jurors
 
-When hopper named an earlier release, isomer judges the difference, and its
-two opinions join scan's `ml`, `floor` and `llm` on the artifact's line (the
-first file line) as `drift_heuristic` and `drift_llm`. Without a baseline neither is
-present, and hopper removes any it held for that file.
+When fletch finds a predecessor for a claimed package release, scan records
+drift on the artifact's first file line. Hopper removes its stored drift
+opinions during an ordinary renewal that omits them.
 
 ```json
-"drift_heuristic":{"class":"hostile","fires_at":25,"base":"9e1c…","engine":"0.5.0"},
-"drift_llm":{"class":"suspicious","model":"qwen3-…","reason":"postinstall now fetches a remote script","base":"9e1c…"}
+"drift_heuristic":{"class":"hostile","fires_at":25,"base":"9e1c…","patch":"f3a9…","engine":"3.4.2"},
+"drift_llm":{"class":"suspicious","fires_at":550,"base":"9e1c…","patch":"f3a9…","risk":8,"reason":"Adds a new install step"}
 ```
 
 | Field | Juror | Meaning |
 | --- | --- | --- |
-| `class` | both | `benign`, `suspicious` or `hostile`: isomer's band |
-| `base` | both | sha256 of the release compared against |
-| `fires_at` | `drift_heuristic` | where the band sits on the level grid. Nothing about a change was calibrated against a benign corpus, so it is placed the way scan places its own interpreted verdicts |
-| `engine` | `drift_heuristic` | isomer's version |
-| `model`, `reason` | `drift_llm` | the interpreter's model, and its phrase, at most 400 bytes |
+| `class` | both | `benign`, `suspicious` or `hostile` on scan's scale |
+| `base` | both | SHA-256 of the baseline artifact |
+| `patch` | both | SHA-256 of the rendered patch |
+| `fires_at` | both | placement of the juror's opinion on scan's level grid |
+| `engine` | `drift_heuristic` | scan version |
+| `risk`, `reason` | `drift_llm` | model's release risk from 0 to 10 and its summary |
 
-Each object is at most 900 bytes and carries no NULs, as hopper requires of
-every juror.
-
-## The verdict
-
-The artifact's `verdict` is the worse of scan's and isomer's finished
-outcomes, where isomer's has its own interpreter already applied: the more
-severe band wins, and within one band the tighter level does
-(`combine::verdict`). When isomer's wins, the verdict takes its band and
-level, and `by` names the juror that decided it: `drift_llm` when the
-interpreter moved isomer to that band, and `drift_heuristic` otherwise. When scan's
-wins it is unchanged, including its `by`, `in` and `reason`.
-
-Members are never touched: their lines are scan's.
+Each object fits hopper's 900-byte limit. The artifact's `verdict` and the
+member lines carry scan's ordinary analysis.
 
 ## Other scanners
 

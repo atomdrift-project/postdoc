@@ -5,12 +5,7 @@
 //! ```
 //!
 //! Prints the version 8 body postdoc would upload for `NEW`, without the
-//! worker name. `OLD`, when given, is the earlier release it is compared
-//! against — what hopper would name as the baseline — and isomer's opinions
-//! join scan's as the `drift_heuristic` and `drift_llm` jurors. Without it there are
-//! no drift jurors, which is the ordinary case for an artifact the corpus has
-//! no predecessor for. `POSTDOC_BASELINE_PURL` and `POSTDOC_BASELINE_VERSION`
-//! stand in for the coordinates hopper would supply with the claim.
+//! worker name. Supply `OLD` to record drift opinions for an explicit baseline.
 //! `POSTDOC_SCANNERS` (default `none`) adds third-party scanners' opinions
 //! under `scanners`, as the daemons' `--scanners` does, found where the
 //! daemons find them or at `POSTDOC_CLAMAV`, `POSTDOC_MALCONTENT` and
@@ -23,9 +18,9 @@ use std::error::Error;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use postdoc::judge::{Analysis, judge};
-use postdoc::result::Baseline;
 use postdoc::scanners::{Input, Scanners, Settings, parse_names};
+use scan::analysis::{Analysis, ModelResources, classify_file};
+use scan::drift::{Side, record};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,46 +39,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         malcontent: std::env::var_os("POSTDOC_MALCONTENT").map(PathBuf::from),
         guarddog: std::env::var_os("POSTDOC_GUARDDOG").map(PathBuf::from),
     })?;
-    let analyzer = scan::Analyzer::load(scan::models_repo::ensure_model_dir()?)?;
-    let scanned = analyzer.scan_file(&new, &filename(&new))?;
-
-    // What hopper would have handed over with the claim. Here the predecessor
-    // is scanned too, so the baseline carries a real digest and a real verdict
-    // of its own rather than placeholders.
-    let baseline = old
-        .as_deref()
-        .map(|old| -> Result<Baseline, Box<dyn Error>> {
-            let before = analyzer.scan_file(old, &filename(old))?;
-            Ok(Baseline {
-                sha256: before.sha256,
-                purl: std::env::var("POSTDOC_BASELINE_PURL").ok(),
-                version: std::env::var("POSTDOC_BASELINE_VERSION").ok(),
-                label: Some("good".to_owned()),
-                fires_at: postdoc::engine::level(before.level),
-            })
-        })
-        .transpose()?;
-
-    let judged = old
-        .as_deref()
-        .map(|old| {
-            isomer::judgement::judge(
-                old,
-                &new,
-                &isomer::options::Options {
-                    offline: true,
-                    ..isomer::options::Options::default()
-                },
-            )
-        })
-        .transpose()?;
-
-    let mut result = judge(Analysis {
-        scan: scanned,
-        isomer: judged,
-        baseline,
-        model: analyzer.model(),
-    })?;
+    let models = scan::models_repo::ensure_model_dir()?;
+    let level = scan::cli::operating_level(None, false, &models);
+    let resources = ModelResources {
+        model: scan::models_repo::load(&models, None, level)?,
+        shap: None,
+        interpret: None,
+        fetch: scan::fetch::FetchPolicy::default(),
+        zip_passwords: scan::ArchivePasswords::default(),
+    };
+    let label = filename(&new);
+    let analysis = || Analysis {
+        upload: true,
+        ..Analysis::new(&label, &resources, 0)
+    };
+    scan::engine::prefetch_cleave_resources_for(std::slice::from_ref(&new));
+    let mut result = classify_file(&new, analysis())?;
+    if let (Some(old), Some(doc)) = (&old, result.upload.as_mut()) {
+        record(
+            Side {
+                name: &filename(old),
+                path: old,
+            },
+            Side {
+                name: &label,
+                path: &new,
+            },
+            analysis(),
+            doc,
+        )?;
+    }
     scanners.run(&mut result, Input::Path(&new));
     let body = result
         .full_body(scan::engine::Members::Kept)

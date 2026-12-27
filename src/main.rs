@@ -2,8 +2,8 @@
 //!
 //! Two modes. `worker` claims artifacts from hopper, judges them, and posts
 //! results back. `serve` answers beamline. Both are long-lived daemons; there
-//! is no one-shot analysis mode, because `atomscan` and `isomer` already are
-//! one. `iter-files` tells hopper which of the files new to its sample tree
+//! is no one-shot analysis mode, which `atomscan` already supplies.
+//! `iter-files` tells hopper which of the files new to its sample tree
 //! are samples, so the master runs one binary rather than postdoc and cleave.
 
 /// jemalloc, plus the compile-time tuning it reads at initialization.

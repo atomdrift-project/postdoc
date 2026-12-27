@@ -1757,6 +1757,7 @@ enum SpoolFile {
     Mapped(bytes::Bytes),
 }
 
+mod drift;
 mod snapshot;
 
 #[cfg(test)]
@@ -4172,11 +4173,24 @@ async fn run_job(
     // deprecation) a live `pkg`/`url` scan fetches — without a refetch. Only
     // attempted when hopper flagged the sample as carrying it; best-effort, so a
     // miss never fails the scan. Consumed as stamped at collection time.
-    let root_registry = if job.has_provenance {
+    let provenance = if job.has_provenance {
         shared.hopper.download_provenance(&job.sha256).await
     } else {
         None
     };
+    let root_registry = provenance
+        .clone()
+        .and_then(scan::provenance::RegistryProvenance::from_bytes);
+    if let Some(provenance) = &root_registry {
+        let reg = &provenance.record;
+        tracing::debug!(
+            sha256 = %job.sha256,
+            ecosystem = %reg.ecosystem,
+            package = %reg.name,
+            version = %reg.version,
+            "registry provenance applied",
+        );
+    }
 
     let input_size = match &payload {
         Some(PrefetchData::Memory(input)) => input.bytes.len() as u64,
@@ -4256,6 +4270,9 @@ async fn run_job(
         let label = Arc::clone(&label);
         let sha_short = Arc::clone(&sha_short);
         let fetched = job.fetched;
+        // A baseline refresh gets the forced-rescan tier. Its own comparison
+        // must not start a chain of rescans across the package's history.
+        let refresh_baseline = job.tier != "forced_rescan";
         tokio::task::spawn_blocking(move || {
             // Runs on a tokio blocking thread; cleave's `par_iter` fan-out
             // work-steals across the process-global rayon pool. Lifecycle logs
@@ -4303,7 +4320,7 @@ async fn run_job(
             // Private snapshots share the in-memory path and original name.
             // Named spools use the same file reader as local files.
             // Always capture dependencies for the upload to hopper.
-            let analysis = scan::analysis::Analysis {
+            let analysis = || scan::analysis::Analysis {
                 cancellation: Some(&cancel),
                 phase: Some(&phase),
                 root_registry: root_registry.as_ref(),
@@ -4317,7 +4334,6 @@ async fn run_job(
                 },
                 deps_for_upload: true,
                 upload: true,
-                cpu_lease,
                 // No whale slot: a refusal here has no other host to go to,
                 // and the cleave gate and memory admission above already
                 // bound what runs.
@@ -4328,7 +4344,19 @@ async fn run_job(
             // their opinions ride the upload and any LLM amendment of it.
             let scanned = |mut result: scan::engine::ScanResult, input: Input<'_>| {
                 shared.scanners.run(&mut result, input);
+                drift::observe(
+                    &shared,
+                    analysis(),
+                    provenance.as_deref(),
+                    refresh_baseline,
+                    input,
+                    &mut result,
+                );
                 result
+            };
+            let analysis = scan::analysis::Analysis {
+                cpu_lease,
+                ..analysis()
             };
             let scan_bytes = |bytes: bytes::Bytes, analysis| {
                 classify_bytes(bytes.clone(), analysis).map(|result| {
@@ -4397,9 +4425,11 @@ async fn run_job(
                 slow.observe(&current, ran, analysis_id, &sha_short, &label);
                 if let Some(limit) = deadline
                     && ran >= limit
-                    && timed_out.is_none()
+                    && !cancel.load(Ordering::Acquire)
                 {
-                    timed_out = Some(limit);
+                    if !current.starts_with("drift:") {
+                        timed_out = Some(limit);
+                    }
                     cancel.store(true, Ordering::Release);
                     tracing::warn!(
                         analysis_id,
@@ -5755,10 +5785,7 @@ impl Hopper {
     /// unreachable hopper, or a malformed body all yield `None` — registry
     /// provenance enriches a scan but must never fail one, exactly as a live
     /// scan fails open when a registry lookup can't be made.
-    async fn download_provenance(
-        &self,
-        sha256: &str,
-    ) -> Option<scan::provenance::RegistryProvenance> {
+    async fn download_provenance(&self, sha256: &str) -> Option<bytes::Bytes> {
         let url = self.url(["v1", "files", sha256, "provenance"]);
         let resp = match self.get(url).send().await {
             Ok(resp) => resp,
@@ -5778,25 +5805,7 @@ impl Hopper {
                 return None;
             }
         };
-        // An empty body carries no provenance.
-        if body.is_empty() {
-            return None;
-        }
-        // `resp.bytes()` already owns a refcounted buffer; move it into
-        // provenance so the complete hopper document survives without another
-        // full-size copy.
-        let provenance = scan::provenance::RegistryProvenance::from_bytes(body);
-        if let Some(provenance) = &provenance {
-            let reg = &provenance.record;
-            tracing::debug!(
-                sha256 = %sha256,
-                ecosystem = %reg.ecosystem,
-                package = %reg.name,
-                version = %reg.version,
-                "registry provenance applied",
-            );
-        }
-        provenance
+        (!body.is_empty()).then_some(body)
     }
 
     /// `/v1/files/{sha256}/llm-input`; hopper takes the digest in lowercase.
@@ -6607,6 +6616,7 @@ mod tests {
         let provenance = test_hopper(&format!("http://{addr}"))
             .download_provenance("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
             .await
+            .and_then(scan::provenance::RegistryProvenance::from_bytes)
             .expect("worker applies provenance");
         assert_eq!(provenance.record.name, "left-pad");
         assert_eq!(provenance.raw().unwrap()["provider_only"]["kept"], true);
@@ -8654,6 +8664,45 @@ mod tests {
             }
         });
         (base, seen)
+    }
+
+    #[tokio::test]
+    async fn baseline_refresh_only_queues_a_different_traits_version() {
+        let (base, seen) = recording_hopper(|seen| {
+            if seen.method == "GET" {
+                let body = serde_json::json!({
+                    "sha256": DESCRIBE_SHA,
+                    "traits_version": "stored-rules",
+                });
+                ("200 OK", body.to_string().into_bytes())
+            } else {
+                ("200 OK", Vec::new())
+            }
+        })
+        .await;
+        let hopper = test_hopper(&base);
+        hopper
+            .refresh_drift_baseline(DESCRIBE_SHA, "stored-rules")
+            .await
+            .unwrap();
+        hopper
+            .refresh_drift_baseline(DESCRIBE_SHA, "current-rules")
+            .await
+            .unwrap();
+        assert_eq!(
+            requests(&seen),
+            [
+                (
+                    "GET".to_owned(),
+                    format!("/v1/lookup?sha256={DESCRIBE_SHA}")
+                ),
+                (
+                    "GET".to_owned(),
+                    format!("/v1/lookup?sha256={DESCRIBE_SHA}")
+                ),
+                ("POST".to_owned(), format!("/v1/work/rescan/{DESCRIBE_SHA}")),
+            ]
+        );
     }
 
     fn requests(seen: &SeenLog) -> Vec<(String, String)> {

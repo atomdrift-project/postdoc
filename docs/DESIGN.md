@@ -1,138 +1,35 @@
 # postdoc
 
-Historical proposal snapshot (2026-09-16). The phases below record the plan at
-that point; current commands and rollout behavior are documented in
+Postdoc claims samples from hopper, analyzes them with scan, and uploads
+the version 8 result. Its server answers beamline analysis requests.
+
+## Drift
+
+For a worker claim with digest-bound package provenance, fletch selects the
+last release below the artifact's published version. It uses the registry's
+version ordering and skips prereleases for a final release. An explicitly
+named archive must have a matching variant in the predecessor. An artifact
+without a usable predecessor has no drift opinion.
+
+The worker stages the baseline from fletch's artifact cache, then calls
+`scan::drift::record` under its analysis budget. Scan compares both sides
+under the same rules. Hopper's stored baseline scan is reused when its traits
+version matches. A stale baseline already in Hopper is queued for rescan
+while the worker measures the difference. A queued refresh never refreshes
+an older baseline in turn. The resulting `drift_heuristic` uses the trait floor
+on diff-rule findings. When the worker has an interpreter configured, it
+can also record `drift_llm`. Both opinions name the baseline digest and the
+patch digest. The ordinary verdict remains the outcome of scan's file
+analysis. See [JSON.md](JSON.md) for the wire fields.
+
+A failed baseline lookup or comparison leaves the ordinary result available
+for upload. The server's interactive analysis does not fetch a baseline.
+
+## September 2026 proposal
+
+The sections below preserve the original rollout proposal and its progress
+notes. Current commands and rollout behavior are documented in
 [README.md](../README.md), [DEPLOY.md](DEPLOY.md), and [SERVER_API.md](SERVER_API.md).
-
-postdoc replaces `atomscan serve` and `atomscan worker`. It is the process that
-sits between hopper and the analyzers: it claims samples, judges them, and
-posts a verdict. Its one HTTP caller is beamline. Scan, cleave, and isomer
-keep their library surfaces and one-shot CLIs. During the transition, a
-Postdoc deployment retires the old Scan daemon on that host before starting.
-
-The one new capability is differential analysis. When a sample has a PURL,
-hopper names an earlier release of the same package that it already holds.
-postdoc fetches that release and runs isomer over the pair, so the verdict
-can say what this release *added*, not only what it contains.
-
-## Principle: postdoc grades nothing
-
-Every severity in the output comes from the engine that produced it. The
-trait floor rule is scan's. The firing level is azoth's, read through scan.
-The per-file LLM blend, including whether and how far it may loosen, is
-scan's interpreter. The differential severity, its band mapping, and the
-diff LLM's authority are isomer's. postdoc owns two things only: the order
-the engines run in and the `max` that folds the two engines' outcomes. It has
-no thresholds, no trait lists, no prompts, and no opinion about LLMs.
-
-## Jurors
-
-A juror is one engine with one opinion. Five can speak on an artifact:
-
-| Key         | Engine                        | Opinion                                     | Folded by |
-|-------------|-------------------------------|---------------------------------------------|-----------|
-| `ml`        | azoth via scan                | firing level (`fires_at`)                   | scan      |
-| `floor`     | cleave traits + scan's floor  | floor: hostile / suspicious / none          | scan      |
-| `llm`       | scan's per-file interpreter   | benign / suspicious / hostile, scan's bound | scan      |
-| `drift_heuristic`  | isomer over (baseline, new)   | isomer severity, mapped to a band by isomer | isomer    |
-| `drift_llm` | isomer's per-diff interpreter | benign / suspicious / hostile               | isomer    |
-
-The first three are scan's, written by scan's upload document exactly as
-`atomscan --hopper` writes them (scan's `JSON_PLAN.md`, "Jurors"). postdoc
-adds the two drift jurors with `UploadDoc::set_juror`, only on the artifact's
-own line and only when there was a baseline ([JSON.md](JSON.md)).
-
-`floor` is the rule scan calls the trait floor (`apply_trait_floor` in scan's
-engine): a model-benign file is raised to hostile when confident crit-5
-traits are corroborated across enough trait families, or to suspicious when
-confident crit-4 traits span enough families.
-
-`ml` is the raw azoth decision, before the floor. Its `fires_at` is the
-tightest false-positive budget per 100M benign files at which the file grades
-hostile, `-1` when it never fires. This is the number beamline, scan's
-`/v1/lookup`, and hopper's `/v1/lookup` already gate on.
-
-`drift_heuristic` runs only when a baseline exists (see Baseline). Isomer maps its
-five-level scale onto scan's three bands; postdoc reads that mapping
-(`engine::isomer_severity`) and does not choose it.
-
-Third-party scanners are not jurors. Both `worker` and `serve` (and the
-server's companion idle worker, which is handed the scanners the server
-found) can run ClamAV, malcontent and GuardDog on the same bytes after scan
-(none by default), and record each opinion with `UploadDoc::set_scanner` under
-`scanners` ([JSON.md](JSON.md#other-scanners)). Each is checked at startup,
-and postdoc refuses to start without one it was asked for: results that
-silently lacked a scanner would read, in hopper, as that scanner having had
-nothing to say. They never move the verdict; what they
-add up to is hopper's lookup rule. Hopper treats a scanner a body leaves out
-as no statement, so `atomscan --hopper`, or a host without clamd, never
-erases another host's finding.
-
-`llm` and `drift_llm` share one endpoint configuration, one circuit breaker,
-and one concurrency budget. What each may do to a verdict is its engine's
-rule, not postdoc's: scan's interpreter moves its outcome by at most one
-band in either direction, and isomer's interpreter does whatever isomer
-decides it may. postdoc reports both opinions and folds neither itself.
-
-## Combining
-
-Severity is the three-band scale scan already uses: benign, suspicious,
-hostile. The level is the `fires_at` number that encodes it, so a consumer
-that only reads a number still sees the combined verdict.
-
-Two engines each produce one outcome, and postdoc keeps the worse:
-
-1. **scan's outcome** is the per-file verdict as scan's engine already
-   computes it: the azoth decision, raised by the trait floor, then blended
-   with the interpreter under scan's own bound. This is `Interpretation.
-   outcome` when the interpreter ran and the floored decision otherwise: the
-   artifact's `verdict` in scan's body. The `ml`, `floor`, and `llm` jurors
-   show the pieces; scan folds them.
-2. **isomer's outcome** is `Report.verdict.severity` mapped through
-   `Severity::band`, with isomer's interpreter already applied by isomer's
-   rules. The `drift_heuristic` and `drift_llm` jurors show the pieces; isomer
-   folds them. When there is no baseline there is no isomer outcome.
-3. `final = max(scan, isomer)`, and within one band the tighter level. A
-   band that came from isomer takes its level from scan's
-   `synthesized_level`, the function scan uses to place an interpreted
-   verdict inside a band.
-
-The verdict's `by` names the one juror that decided it, so a reader can tell
-a model verdict from a floor verdict from a diff verdict. When scan's outcome
-stands, `by` is scan's; when isomer's wins, it is `drift_llm` if isomer's
-interpreter moved isomer to the final band, and `drift_heuristic` otherwise.
-
-## Baseline
-
-The baseline is the release postdoc diffs against. Hopper chooses it, because
-hopper is the only party that knows what it holds. The rule is the
-version-drift predicate hopper already has, generalized:
-
-> the newest earlier top-level sample with the same `purl_base`, a different
-> version, an analysis on file, no `skip`, and `label <> 'bad'`; failing
-> that, the newest earlier analyzed sample of any label.
-
-"Earlier" is by `created_at`, not by parsed version, for the reason hopper's
-triage code gives: there is no version grammar shared across ecosystems, and
-arrival order answers the question without inventing one.
-
-A convicted predecessor is a valid baseline. Isomer already handles the case
-where the old side is itself hostile. The drift jurors name the baseline by
-digest (`base`). When no baseline exists, neither drift juror is present.
-
-The registry is not consulted for a predecessor in this version. Hopper is
-the corpus; a registry fallback can be added later without changing the wire
-shape.
-
-## Result JSON
-
-postdoc has no result shape of its own. It sends scan's version 8 body, built
-by scan's upload document, with the drift jurors added and the verdict
-folded: [JSON.md](JSON.md) lists exactly what postdoc changes, and scan's
-`JSON_PLAN.md` specifies the rest. An earlier draft of this design had a
-postdoc result object with five judge envelopes, `decided_by` and a `/v2`;
-the version 8 body carries the same opinions as jurors, so that object was
-never built.
 
 ## Modes
 

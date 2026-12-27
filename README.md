@@ -13,12 +13,11 @@ postdoc replaces both, so that several engines can judge the same artifact:
 | Engine                       | Question                                   |
 | ---------------------------- | ------------------------------------------ |
 | scan                         | Is this file malicious?                    |
-| isomer                       | What did this release add to the last one? |
+| scan drift                   | What did this release add to the last one? |
 | ClamAV, malcontent, GuardDog | What do other scanners say? Optional.      |
 
-postdoc adds no opinion of its own. The verdict is the worse of scan's and
-isomer's, and names the engine that decided it. The other scanners are
-reported beside the verdict and never change it.
+Scan supplies the verdict on the artifact. The worker records release drift
+and optional scanner opinions alongside it.
 
 ## Modes
 
