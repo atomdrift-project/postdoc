@@ -11,13 +11,14 @@ version ordering and skips prereleases for a final release. An explicitly
 named archive must have a matching variant in the predecessor. An artifact
 without a usable predecessor has no drift opinion.
 
-The worker stages the baseline from fletch's artifact cache, then calls
-`scan::drift::record` under its analysis budget. Scan compares both sides
-under the same rules. Hopper's stored baseline scan is reused when its traits
-version matches. A stale baseline already in Hopper is queued for rescan
-while the worker measures the difference. A queued refresh never refreshes
-an older baseline in turn. The resulting `drift_heuristic` uses the trait floor
-on diff-rule findings. When the worker has an interpreter configured, it
+While the worker scans the new release, it fetches the predecessor from
+Hopper by verified digest when available. It falls back to fletch and the
+registry. A baseline verdict from the same ruleset or confirmed within the
+past 48 hours can serve Prism. When that verdict needs a refresh, the worker
+classifies the baseline from its in-memory analysis and uploads it alongside
+the new release, using the normal result upload. The comparison uses both
+in-memory reports under the current ruleset. The resulting
+`drift_heuristic` uses the trait floor on diff-rule findings. When the worker has an interpreter configured, it
 can also record `drift_llm`. Both opinions name the baseline digest and the
 patch digest. The ordinary verdict remains the outcome of scan's file
 analysis. See [JSON.md](JSON.md) for the wire fields.

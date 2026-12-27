@@ -2922,15 +2922,26 @@ async fn finish_job(
         elapsed: out.elapsed,
     };
     let describe = job.tier == TIER_MISSING_LLM;
-    post_verdict(
+    let current = post_verdict(
         &shared,
         llm_pass(&resources),
         verdict,
         &job.sha256,
         describe,
         queue_id,
-    )
-    .await;
+    );
+    if let Some(refresh) = out.baseline {
+        tokio::join!(current, async {
+            if tokio::time::timeout(Duration::from_secs(30), refresh.publish(&shared.hopper))
+                .await
+                .is_err()
+            {
+                tracing::warn!(sha256 = %job.sha256, "baseline result upload timed out");
+            }
+        });
+    } else {
+        current.await;
+    }
 }
 
 /// Count a job whose result is posted, stopping a `--max-jobs` run at its
@@ -4103,6 +4114,7 @@ impl From<anyhow::Error> for JobError {
 /// A finished analysis, ready to post.
 struct JobOutput {
     result: scan::engine::ScanResult,
+    baseline: Option<drift::Refresh>,
     deps: Vec<scan::engine::DepResult>,
     elapsed: Duration,
 }
@@ -4262,6 +4274,14 @@ async fn run_job(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
+    let baseline = drift::start(
+        shared,
+        provenance.as_deref(),
+        &job.sha256,
+        &label,
+        job.tier != "forced_rescan",
+        &cancel,
+    );
     let mut handle = {
         let shared = Arc::clone(shared);
         let resources = Arc::clone(resources);
@@ -4270,9 +4290,6 @@ async fn run_job(
         let label = Arc::clone(&label);
         let sha_short = Arc::clone(&sha_short);
         let fetched = job.fetched;
-        // A baseline refresh gets the forced-rescan tier. Its own comparison
-        // must not start a chain of rescans across the package's history.
-        let refresh_baseline = job.tier != "forced_rescan";
         tokio::task::spawn_blocking(move || {
             // Runs on a tokio blocking thread; cleave's `par_iter` fan-out
             // work-steals across the process-global rayon pool. Lifecycle logs
@@ -4342,43 +4359,70 @@ async fn run_job(
             };
             // The third-party scanners read the same bytes, after scan, so
             // their opinions ride the upload and any LLM amendment of it.
-            let scanned = |mut result: scan::engine::ScanResult, input: Input<'_>| {
-                shared.scanners.run(&mut result, input);
-                drift::observe(
-                    &shared,
-                    analysis(),
-                    provenance.as_deref(),
-                    refresh_baseline,
-                    input,
-                    &mut result,
-                );
-                result
-            };
-            let analysis = scan::analysis::Analysis {
+            let revision = baseline
+                .as_ref()
+                .map(|_| cleave::cache::traits_revision_fingerprint());
+            let mut report = None;
+            let current = scan::analysis::Analysis {
                 cpu_lease,
+                retain_report: baseline.as_ref().map(|_| &mut report),
                 ..analysis()
             };
-            let scan_bytes = |bytes: bytes::Bytes, analysis| {
-                classify_bytes(bytes.clone(), analysis).map(|result| {
+            let scanned = |result: Result<scan::engine::ScanResult>,
+                           input: Input<'_>,
+                           report: Option<cleave::AnalysisReport>| {
+                let mut result = result?;
+                shared.scanners.run(&mut result, input);
+                let refresh = baseline.zip(revision).zip(report.as_ref()).and_then(
+                    |((baseline, revision), report)| {
+                        drift::observe(
+                            &shared,
+                            baseline,
+                            analysis(),
+                            input,
+                            (report, revision),
+                            &mut result,
+                        )
+                    },
+                );
+                Ok((result, refresh))
+            };
+            // Keep the input alive for the scanners and the comparison, even
+            // when the scan took ownership of a refcounted buffer.
+            let result = match (payload, local.as_ref()) {
+                (Some(PrefetchData::Memory(data)), _) => {
+                    let bytes = data.into_analysis();
+                    let result = classify_bytes(bytes.clone(), current);
                     scanned(
                         result,
                         Input::Bytes {
                             bytes: &bytes,
                             name: &label,
                         },
+                        report,
                     )
-                })
-            };
-            let result = match (payload, local.as_ref()) {
-                (Some(PrefetchData::Memory(data)), _) => scan_bytes(data.into_analysis(), analysis),
+                }
                 (Some(PrefetchData::Spooled(spooled)), _) => match spooled.file {
-                    SpoolFile::Named { path, _reservation } => classify_file(&path, analysis)
-                        .map(|result| scanned(result, Input::Path(&path))),
+                    SpoolFile::Named { path, _reservation } => {
+                        let result = classify_file(&path, current);
+                        scanned(result, Input::Path(&path), report)
+                    }
                     #[cfg(target_os = "linux")]
-                    SpoolFile::Mapped(bytes) => scan_bytes(bytes, analysis),
+                    SpoolFile::Mapped(bytes) => {
+                        let result = classify_bytes(bytes.clone(), current);
+                        scanned(
+                            result,
+                            Input::Bytes {
+                                bytes: &bytes,
+                                name: &label,
+                            },
+                            report,
+                        )
+                    }
                 },
                 (_, Some(path)) => {
-                    classify_file(path, analysis).map(|result| scanned(result, Input::Path(path)))
+                    let result = classify_file(path, current);
+                    scanned(result, Input::Path(path), report)
                 }
                 (None | Some(PrefetchData::Local), None) => Err(anyhow::anyhow!(
                     "no downloaded bytes and no local path for {label}"
@@ -4449,10 +4493,11 @@ async fn run_job(
         return Err(JobError::TimedOut(limit));
     }
     match joined {
-        Ok(Ok(mut result)) => {
+        Ok(Ok((mut result, baseline))) => {
             let deps = std::mem::take(&mut result.dependency_results);
             Ok(JobOutput {
                 result,
+                baseline,
                 deps,
                 elapsed: start.elapsed(),
             })
@@ -5658,9 +5703,20 @@ impl Hopper {
     /// a multi-GiB sample downloads with a constant memory footprint.
     async fn download_to_spool(
         &self,
+        reservation: SpoolReservation,
+        sha256: &str,
+        path: &str,
+    ) -> Result<SpooledPayload> {
+        self.download_to_spool_named(reservation, sha256, path, None)
+            .await
+    }
+
+    async fn download_to_spool_named(
+        &self,
         mut reservation: SpoolReservation,
         sha256: &str,
         path: &str,
+        suffix: Option<&str>,
     ) -> Result<SpooledPayload> {
         // The digest becomes part of the spool filename below. `prefetch_one`
         // already rejects a malformed one, but this is the function that builds
@@ -5708,8 +5764,13 @@ impl Hopper {
         // GGUF models benefit from Cleave's sparse file reader. Other large
         // downloads can share the original bytes, including disk images
         // whose type can only be identified from the end of the file.
-        let map_input = head.len() == crate::admission::SNIFF_BYTES && !head.starts_with(b"GGUF");
-        let mut file = snapshot::Writer::new(&spool.dir, &sha256[..16], map_input)
+        let map_input = suffix.is_none()
+            && head.len() == crate::admission::SNIFF_BYTES
+            && !head.starts_with(b"GGUF");
+        let suffix = suffix
+            .and_then(|name| Path::new(name).file_name()?.to_str())
+            .unwrap_or("");
+        let mut file = snapshot::Writer::new(&spool.dir, &sha256[..16], suffix, map_input)
             .with_context(|| format!("cannot create spool file in {}", spool.dir.display()))?;
         let mut written: u64 = 0;
         let mut hasher = Sha256::new();
@@ -8664,45 +8725,6 @@ mod tests {
             }
         });
         (base, seen)
-    }
-
-    #[tokio::test]
-    async fn baseline_refresh_only_queues_a_different_traits_version() {
-        let (base, seen) = recording_hopper(|seen| {
-            if seen.method == "GET" {
-                let body = serde_json::json!({
-                    "sha256": DESCRIBE_SHA,
-                    "traits_version": "stored-rules",
-                });
-                ("200 OK", body.to_string().into_bytes())
-            } else {
-                ("200 OK", Vec::new())
-            }
-        })
-        .await;
-        let hopper = test_hopper(&base);
-        hopper
-            .refresh_drift_baseline(DESCRIBE_SHA, "stored-rules")
-            .await
-            .unwrap();
-        hopper
-            .refresh_drift_baseline(DESCRIBE_SHA, "current-rules")
-            .await
-            .unwrap();
-        assert_eq!(
-            requests(&seen),
-            [
-                (
-                    "GET".to_owned(),
-                    format!("/v1/lookup?sha256={DESCRIBE_SHA}")
-                ),
-                (
-                    "GET".to_owned(),
-                    format!("/v1/lookup?sha256={DESCRIBE_SHA}")
-                ),
-                ("POST".to_owned(), format!("/v1/work/rescan/{DESCRIBE_SHA}")),
-            ]
-        );
     }
 
     fn requests(seen: &SeenLog) -> Vec<(String, String)> {

@@ -17,7 +17,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(dir: &Path, prefix: &str, map_input: bool) -> io::Result<Self> {
+    pub(super) fn new(dir: &Path, prefix: &str, suffix: &str, map_input: bool) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         if map_input {
             use std::os::unix::fs::OpenOptionsExt;
@@ -37,7 +37,10 @@ impl Writer {
         #[cfg(not(target_os = "linux"))]
         let _ = map_input;
         // Also covers filesystems without O_TMPFILE support.
-        let temp = tempfile::Builder::new().prefix(prefix).tempfile_in(dir)?;
+        let temp = tempfile::Builder::new()
+            .prefix(prefix)
+            .suffix(suffix)
+            .tempfile_in(dir)?;
         let (file, path) = temp.into_parts();
         Ok(Self {
             file: tokio::fs::File::from_std(file),
