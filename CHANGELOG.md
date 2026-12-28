@@ -2,6 +2,22 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.5.0 (2026-12-27)
+
+### Features
+
+- Analysis moves to scan 3.4.2, folding release drift into the main engine and dropping the separate `isomer` dependency.
+- Workers now diff package releases against their predecessor, recording `drift_heuristic` and drift LLM opinions beside scan's verdict.
+- Predecessors come from registry version order, skipping prereleases for final releases and matching wheel tags or archive variants.
+- Stale or unanalyzed baselines get classified from the drift pass and uploaded to hopper alongside the new release.
+
+### Optimizations
+
+- Workers fetch the predecessor in parallel with the scan, grabbing hopper's verified copy before hitting the registry.
+- Drift comparisons reuse both in-memory analysis reports instead of scanning the new release twice.
+- Releases whose predecessor carries the same SHA-256 skip the download and diff altogether.
+- Package lookups to hopper now pass `files=0`, stopping hopper from building release lists the server already assembles.
+
 ## 1.4.0 (2026-12-24)
 
 ### Features

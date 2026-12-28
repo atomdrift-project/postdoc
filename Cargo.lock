@@ -290,10 +290,12 @@ dependencies = [
 [[package]]
 name = "atomdrift-drift"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/scan.git#785d8ecff1003da6d0c55b896a9729b0ca35f57c"
+source = "git+https://github.com/atomdrift-project/scan.git#7fb17cf472e818d603236a2dc0870a0ce97e135e"
 dependencies = [
  "anyhow",
+ "ar",
  "cleave",
+ "memchr",
  "rayon",
  "serde",
  "serde_json",
@@ -307,7 +309,7 @@ dependencies = [
 [[package]]
 name = "atomdrift-scan"
 version = "3.4.2"
-source = "git+https://github.com/atomdrift-project/scan.git#785d8ecff1003da6d0c55b896a9729b0ca35f57c"
+source = "git+https://github.com/atomdrift-project/scan.git#7fb17cf472e818d603236a2dc0870a0ce97e135e"
 dependencies = [
  "anyhow",
  "atomdrift-drift",
@@ -3587,7 +3589,7 @@ dependencies = [
 
 [[package]]
 name = "postdoc"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "atomdrift-scan",
@@ -5231,9 +5233,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -5664,9 +5666,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-swift"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a67f1d1acd5ef161ad1b531a2b2bce5aeca5ddc1a7fc84e0276947c1ba3ab9a4"
+checksum = "5b1189cdad97549bf91142e96acc8f2fcebdb88a7ce6f3fd791031534028b0c1"
 dependencies = [
  "cc",
  "tree-sitter-language",
