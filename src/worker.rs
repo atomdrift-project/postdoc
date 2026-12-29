@@ -245,6 +245,48 @@ fn tail_cap_from(slots: usize, override_value: Option<usize>) -> usize {
         .map_or(slots.saturating_mul(2), |v| v.max(slots))
 }
 
+/// One lane of [`CleaveGate`].
+///
+/// Ordinary arrivals serialize on `normal_queue` so at most one waits inside
+/// `permits` at a time. Priority drift re-entry bypasses `normal_queue` and
+/// takes the next freed permit instead of queueing behind hundreds of newly
+/// claimed jobs, while `try_admit` succeeds only when capacity is genuinely
+/// spare (no ordinary waiter queued and a permit immediately available).
+#[derive(Debug)]
+struct PriorityLane {
+    permits: Arc<Semaphore>,
+    normal_queue: Arc<AsyncMutex<()>>,
+}
+
+impl PriorityLane {
+    fn new(count: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(count)),
+            normal_queue: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    async fn admit(&self) -> Result<OwnedSemaphorePermit> {
+        let _turn = self.normal_queue.lock().await;
+        Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .context("cleave analysis gate closed")
+    }
+
+    async fn admit_priority(&self) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .context("cleave analysis gate closed")
+    }
+
+    fn try_admit(&self) -> Option<OwnedSemaphorePermit> {
+        let _turn = self.normal_queue.try_lock().ok()?;
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+}
+
 /// The two admission lanes around the blocking cleave classify.
 ///
 /// The whale gate (`cleave_concurrency`) exists to keep memory-bandwidth-heavy
@@ -258,9 +300,9 @@ fn tail_cap_from(slots: usize, override_value: Option<usize>) -> usize {
 /// +1.9 GB on the whale-heavy long run — the pool starves).
 #[derive(Debug)]
 struct CleaveGate {
-    whale: Arc<Semaphore>,
+    whale: PriorityLane,
     reserved: Option<Arc<Semaphore>>,
-    small: Arc<Semaphore>,
+    small: PriorityLane,
     small_max_bytes: u64,
 }
 
@@ -271,11 +313,9 @@ impl CleaveGate {
         // can leave that pool idle for minutes. Count it within the cap.
         let reserved = (whale_slots >= 32).then(|| Arc::new(Semaphore::new(1)));
         Self {
-            whale: Arc::new(Semaphore::new(
-                whale_slots - usize::from(reserved.is_some()),
-            )),
+            whale: PriorityLane::new(whale_slots - usize::from(reserved.is_some())),
             reserved,
-            small: Arc::new(Semaphore::new(small_slots)),
+            small: PriorityLane::new(small_slots),
             small_max_bytes,
         }
     }
@@ -288,22 +328,63 @@ impl CleaveGate {
     /// Wait for the lane a job of `size` bytes takes. The semaphores are never
     /// closed, so this only fails if that changes.
     async fn admit(&self, size: u64) -> Result<OwnedSemaphorePermit> {
-        let permit = if self.is_small(size) {
-            Arc::clone(&self.small).acquire_owned().await
+        if self.is_small(size) {
+            self.small.admit().await
         } else if size >= GIB
             && let Some(reserved) = &self.reserved
         {
             // A queue of only large inputs can still use the entire gate.
             tokio::select! {
                 biased;
-                result = Arc::clone(reserved).acquire_owned() => result,
-                result = Arc::clone(&self.whale).acquire_owned() => result,
+                result = Arc::clone(reserved).acquire_owned() => result.context("cleave analysis gate closed"),
+                result = self.whale.admit() => result,
             }
         } else {
-            Arc::clone(&self.whale).acquire_owned().await
-        };
-        permit.context("cleave analysis gate closed")
+            self.whale.admit().await
+        }
     }
+
+    /// Priority entry for a drift baseline whose download completed after the
+    /// primary job released its permit. Bypasses the ordinary job queue.
+    async fn admit_drift(&self, size: u64) -> Result<OwnedSemaphorePermit> {
+        if self.is_small(size) {
+            self.small.admit_priority().await
+        } else if size >= GIB
+            && let Some(reserved) = &self.reserved
+        {
+            tokio::select! {
+                biased;
+                result = Arc::clone(reserved).acquire_owned() => result.context("cleave analysis gate closed"),
+                result = self.whale.admit_priority() => result,
+            }
+        } else {
+            self.whale.admit_priority().await
+        }
+    }
+
+    /// Acquire a permit immediately only when this worker has spare capacity
+    /// on the lane `size` uses (no ordinary jobs queued behind it).
+    fn try_admit(&self, size: u64) -> Option<OwnedSemaphorePermit> {
+        if self.is_small(size) {
+            self.small.try_admit()
+        } else if size >= GIB
+            && let Some(reserved) = &self.reserved
+        {
+            Arc::clone(reserved)
+                .try_acquire_owned()
+                .ok()
+                .or_else(|| self.whale.try_admit())
+        } else {
+            self.whale.try_admit()
+        }
+    }
+}
+
+/// CPU gate permit and memory reservation held across an analysis and, when
+/// drift runs serially on a saturated worker, across its baseline comparison.
+pub(super) struct CpuHold {
+    _permit: OwnedSemaphorePermit,
+    _admission: crate::admission::AdmissionGuard,
 }
 
 type ResourceHandle = Arc<RwLock<Arc<ModelResources>>>;
@@ -2322,6 +2403,9 @@ struct WorkerShared {
     spool: Arc<SpoolState>,
     admission: Arc<MemoryAdmission>,
     cleave_gate: CleaveGate,
+    /// Bounds concurrent upstream registry lookups and downloads for drift
+    /// baselines so wide workers do not self-throttle external registries.
+    drift_fetch: Arc<Semaphore>,
     /// Analyses allowed past their slot (see [`slot_loop`]).
     tails: Arc<Semaphore>,
     /// Second opinions allowed to wait for the LLM endpoint (see
@@ -2506,6 +2590,7 @@ impl WorkerShared {
             // co-residing. It pauses and reclaims; it never kills the worker.
             admission: MemoryAdmission::new(config.max_rss.map_or(0, NonZeroU64::get)),
             cleave_gate: CleaveGate::new(cleave_slots, small_lane, tuning.small_job_bytes),
+            drift_fetch: Arc::new(Semaphore::new(slots.clamp(4, 16))),
             tails: Arc::new(Semaphore::new(tail_cap)),
             llm_queue: Arc::new(Semaphore::new(llm_backlog)),
             outstanding: AtomicUsize::new(0),
@@ -4274,12 +4359,24 @@ async fn run_job(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
+    let revision = cleave::cache::traits_revision_fingerprint();
+    let follow = if job.fetched {
+        scan::fetch::FetchPolicy {
+            urls: false,
+            ..resources.fetch
+        }
+    } else {
+        resources.fetch
+    };
     let baseline = drift::start(
         shared,
+        Arc::clone(resources),
         provenance.as_deref(),
         &job.sha256,
         &label,
         job.tier == "forced_rescan",
+        follow,
+        revision,
         &cancel,
     );
     let mut handle = {
@@ -4324,17 +4421,25 @@ async fn run_job(
             // An abort skips the drop, leaving the entry live for the dump —
             // exactly the suspect set we want. See `scan::crash_dump`.
             let _inflight = scan::crash_dump::register(analysis_id, thread_id, &sha_short, &label);
-            // The nested-work permit stays on this blocking thread through
-            // classify/fetch/graft — dropping it from the async frame on cancel
-            // would admit another tree while this one still owns Rayon workers
-            // — and is handed to `classify_report` as a lease it releases right
-            // before the LLM round trip, so the pool is not idle for a network
-            // wait. The memory reservation goes with it. If classify bails
-            // earlier the unused lease drops both.
-            let cpu_lease: Option<scan::engine::CpuLease> = Some(Box::new(move || {
-                drop(cleave_permit);
-                drop(admission);
-            }));
+            // The nested-work permit and memory reservation stay on this
+            // blocking thread through classify/fetch/graft — dropping them from
+            // the async frame on cancel would admit another tree while this one
+            // still owns Rayon workers. When no drift comparison runs, the
+            // lease drops both right before `classify_report` returns. When
+            // drift is active, `classify_*` already defers its standalone LLM
+            // pass whenever `cpu_lease` is `Some`, so keeping the hold across
+            // `classify_*` lets a saturated worker analyze the baseline
+            // serially without re-entering a congested cleave gate.
+            let mut hold = Some(CpuHold {
+                _permit: cleave_permit,
+                _admission: admission,
+            });
+            let cpu_lease: Option<scan::engine::CpuLease> = if baseline.is_some() {
+                Some(Box::new(|| {}))
+            } else {
+                let released = hold.take();
+                Some(Box::new(move || drop(released)))
+            };
             // Private snapshots share the in-memory path and original name.
             // Named spools use the same file reader as local files.
             // Always capture dependencies for the upload to hopper.
@@ -4342,14 +4447,7 @@ async fn run_job(
                 cancellation: Some(&cancel),
                 phase: Some(&phase),
                 root_registry: root_registry.as_ref(),
-                follow: if fetched {
-                    scan::fetch::FetchPolicy {
-                        urls: false,
-                        ..resources.fetch
-                    }
-                } else {
-                    resources.fetch
-                },
+                follow,
                 deps_for_upload: true,
                 upload: true,
                 // No whale slot: a refusal here has no other host to go to,
@@ -4360,9 +4458,6 @@ async fn run_job(
             };
             // ClamAV runs in parallel with native analysis; any remaining
             // scanners finish afterwards so all opinions ride the upload.
-            let revision = baseline
-                .as_ref()
-                .map(|_| cleave::cache::traits_revision_fingerprint());
             let mut report = None;
             let current = scan::analysis::Analysis {
                 cpu_lease,
@@ -4373,18 +4468,18 @@ async fn run_job(
                            input: Input<'_>,
                            report: Option<cleave::diff::DiffInput>| {
                 let mut result = result?;
-                let refresh = baseline.zip(revision).zip(report).and_then(
-                    |((baseline, revision), report)| {
-                        drift::observe(
-                            &shared,
-                            baseline,
-                            analysis(),
-                            input,
-                            (report, revision),
-                            &mut result,
-                        )
-                    },
-                );
+                let refresh = baseline.zip(report).and_then(|(baseline, report)| {
+                    drift::observe(
+                        &shared,
+                        baseline,
+                        analysis(),
+                        input,
+                        (report, revision),
+                        hold.take(),
+                        &mut result,
+                    )
+                });
+                drop(hold);
                 Ok((result, refresh))
             };
             // Keep the input alive for the scanners and the comparison, even
@@ -8112,6 +8207,73 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn cleave_gate_try_admit_requires_spare_capacity() {
+        let gate = Arc::new(CleaveGate::new(2, 2, MIB));
+        let p1 = gate.try_admit(512).unwrap();
+        let p2 = gate.try_admit(512).unwrap();
+        // Full lane has no spare capacity.
+        assert!(gate.try_admit(512).is_none());
+
+        // Even once one permit is freed, a queued ordinary job means there is
+        // no spare capacity to steal for simultaneous baseline work.
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = tokio::spawn(async move { waiter_gate.admit(512).await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(gate.try_admit(512).is_none());
+
+        drop(p1);
+        let p3 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(gate.try_admit(512).is_none());
+
+        drop(p2);
+        drop(p3);
+        assert!(gate.try_admit(512).is_some());
+    }
+
+    #[tokio::test]
+    async fn cleave_gate_admit_drift_jumps_ahead_of_queued_normal_jobs() {
+        let gate = Arc::new(CleaveGate::new(1, 1, MIB));
+        let held = gate.admit(512).await.unwrap();
+
+        // Queue three ordinary jobs behind the single small permit.
+        let mut normal_tasks = Vec::new();
+        for _ in 0..3 {
+            let g = Arc::clone(&gate);
+            normal_tasks.push(tokio::spawn(async move {
+                let permit = g.admit(512).await.unwrap();
+                // Keep the permit briefly so order is observable.
+                tokio::task::yield_now().await;
+                drop(permit);
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // A drift waiter bypasses `normal_queue` (at most one ordinary job is
+        // ahead of it in `permits`), so releasing `held` lets drift acquire
+        // quickly without waiting behind the full queue.
+        let drift_gate = Arc::clone(&gate);
+        let drift = tokio::spawn(async move { drift_gate.admit_drift(512).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        drop(held);
+        let drift_permit = tokio::time::timeout(Duration::from_secs(1), drift)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(drift_permit);
+
+        for task in normal_tasks {
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[test]
     fn cleave_concurrency_scales_with_pool_and_respects_slot_cap() {
         assert_eq!(small_lane_from(16, None), 16);
@@ -8798,6 +8960,8 @@ mod tests {
                 }],
                 "refs": [],
                 "drift": [],
+                "panel": {"rules": null, "clamav": null, "llm": null, "grid_max": 100},
+                "file_vote": null,
                 "scanners": {},
                 "llm_gate": tier.to_ascii_lowercase()
             }

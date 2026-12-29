@@ -418,6 +418,30 @@ impl MemoryAdmission {
             .collect()
     }
 
+    /// Try to acquire admission immediately without waiting or reclaiming.
+    /// Returns `None` when committed reservations, live RSS, or host available
+    /// memory have no spare headroom for this job.
+    pub(crate) fn try_admit(
+        self: &Arc<Self>,
+        sha256: Arc<str>,
+        path: Arc<str>,
+        file_type: Arc<str>,
+        on_disk_bytes: i64,
+        head: Option<&[u8]>,
+    ) -> Option<AdmissionGuard> {
+        let est = self.fixed_est_bytes.unwrap_or_else(|| {
+            dynamic_estimate_bytes(
+                &path,
+                &file_type,
+                on_disk_bytes,
+                head,
+                self.archive_multiplier,
+            )
+        });
+        self.try_reserve(est).ok()?;
+        Some(self.register(sha256, path, file_type, on_disk_bytes, est))
+    }
+
     /// Acquire admission, awaiting free memory asynchronously (worker dispatch
     /// loop). The returned guard releases the reservation on drop.
     /// `on_disk_bytes` is the hopper-reported size, recorded only for the
@@ -994,5 +1018,50 @@ mod tests {
         assert!(g.try_reserve(est).is_ok());
         assert!(g.try_reserve(1).is_err());
         assert_eq!(g.reserved.load(Ordering::Acquire), 10 * GB);
+    }
+
+    #[test]
+    fn try_admit_succeeds_only_while_headroom_exists() {
+        let g = gate(4 * GB, 2 * GB, no_used);
+        let first = g.try_admit(
+            Arc::from("a"),
+            Arc::from("a.tgz"),
+            Arc::from("tgz"),
+            0,
+            None,
+        );
+        assert!(first.is_some());
+        let second = g.try_admit(
+            Arc::from("b"),
+            Arc::from("b.tgz"),
+            Arc::from("tgz"),
+            0,
+            None,
+        );
+        assert!(second.is_some());
+        // Ceiling reached: returns None immediately instead of blocking.
+        let third = g.try_admit(
+            Arc::from("c"),
+            Arc::from("c.tgz"),
+            Arc::from("tgz"),
+            0,
+            None,
+        );
+        assert!(third.is_none());
+        assert_eq!(g.reserved_bytes(), 4 * GB);
+
+        drop(first);
+        assert_eq!(g.reserved_bytes(), 2 * GB);
+        let retry = g.try_admit(
+            Arc::from("c"),
+            Arc::from("c.tgz"),
+            Arc::from("tgz"),
+            0,
+            None,
+        );
+        assert!(retry.is_some());
+        drop(second);
+        drop(retry);
+        assert_eq!(g.reserved_bytes(), 0);
     }
 }

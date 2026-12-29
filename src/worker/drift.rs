@@ -10,22 +10,27 @@ use anyhow::{Context as _, Result};
 use fletch::RefLocator;
 use fletch::fetch::{ArtifactCandidate, ArtifactMatrix, ResolveError};
 use fletch::purl::Purl;
-use scan::analysis::{Analysis, analyze_file, classify_analyzed_file};
+use scan::analysis::{Analysis, ModelResources, analyze_file, classify_analyzed_file};
 use scan::drift::{Change, Side};
 use scan::engine::{DepResult, ScanResult};
+use scan::fetch::FetchPolicy;
 
 use super::{
-    Hopper, Input, Post, SpoolFile, SpoolReservation, SpoolState, Verdict, WorkerShared,
+    CpuHold, Hopper, Input, Post, SpoolFile, SpoolReservation, SpoolState, Verdict, WorkerShared,
     read_capped,
 };
 
 const BASELINE_MAX_AGE: u64 = 48 * 60 * 60;
 
-// Drift is best-effort and runs after the primary scan has already finished,
-// while still holding the job's blocking thread, DiffInput, ScanResult, and
-// staged baseline. Bound how long it waits for a congested cleave gate or
-// memory admission instead of parking hundreds of threads behind slow whales.
-const ADMISSION_WAIT: Duration = Duration::from_secs(30);
+// Hold the primary job's CPU lease across a short grace window if baseline
+// preparation is about to finish, avoiding a permit release and re-acquire.
+// Longer waits (slow upstream downloads or an in-flight parallel baseline
+// analysis) release the hold so other jobs can use the CPU lane.
+const HOLD_WAIT: Duration = Duration::from_millis(250);
+
+// Bounded retries for transient upstream registry or download failures.
+const REGISTRY_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(300), Duration::from_millis(900)];
 
 // Scan prefixes the worker name with "scan+" in the upload sidecar.
 // Preserve that convention so Hopper also recognizes a fetched dependency.
@@ -60,16 +65,13 @@ fn comparison_target(provenance: &[u8], sha256: &str, forced_rescan: bool) -> Op
     (!baseline).then_some(purl)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Action {
-    Discover,
-    Renew,
-    Skip,
-}
-
 #[derive(Default, serde::Deserialize)]
 struct BaselineArtifact {
     sha256: String,
+    #[serde(default)]
+    purl: String,
+    #[serde(default)]
+    file_name: String,
     size: u64,
     traits_version: Option<String>,
     analyzed_at: Option<String>,
@@ -78,20 +80,8 @@ struct BaselineArtifact {
 }
 
 impl BaselineArtifact {
-    fn action(&self, ruleset: &str, now: u64) -> Action {
-        if !self.has_result {
-            // Held bytes are already awaiting a first scan. A provisional
-            // result would take that job out of Hopper's queue.
-            if self.held {
-                Action::Skip
-            } else {
-                Action::Discover
-            }
-        } else if self.reusable(ruleset, now) {
-            Action::Skip
-        } else {
-            Action::Renew
-        }
+    fn needs_refresh(&self, ruleset: &str, now: u64) -> bool {
+        !self.reusable(ruleset, now)
     }
 
     fn reusable(&self, ruleset: &str, now: u64) -> bool {
@@ -116,6 +106,9 @@ struct Baseline {
     url: String,
     stamp: Option<BaselineArtifact>,
     current_purl: String,
+    /// Populated when spare worker capacity allowed analyzing the baseline
+    /// simultaneously with the primary scan.
+    analyzed: Option<(cleave::AnalysisReport, std::time::Instant)>,
 }
 
 pub(super) struct Preparation(tokio::task::JoinHandle<Result<Option<Baseline>>>);
@@ -126,13 +119,18 @@ impl Drop for Preparation {
     }
 }
 
-/// Fetch and check the predecessor while the ordinary scan runs.
+/// Fetch and check the predecessor while the ordinary scan runs, and analyze
+/// it simultaneously when the worker has spare CPU and memory capacity.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     shared: &Arc<WorkerShared>,
+    resources: Arc<ModelResources>,
     provenance: Option<&[u8]>,
     sha256: &str,
     label: &str,
     forced_rescan: bool,
+    follow: FetchPolicy,
+    revision: i64,
     cancel: &Arc<AtomicBool>,
 ) -> Option<Preparation> {
     let purl = comparison_target(provenance?, sha256, forced_rescan)?;
@@ -145,8 +143,68 @@ pub(super) fn start(
     let sha256 = sha256.to_owned();
     Some(Preparation(tokio::spawn(async move {
         let current_purl = purl.to_string();
-        let resolved = tokio::task::spawn_blocking(move || predecessor(&purl, &label)).await??;
-        let Some(Previous { locator, candidate }) = resolved else {
+        let fetch_permit = acquire_fetch_permit(&shared.drift_fetch, &cancel).await?;
+        let resolved = match predecessor_with_retry(&purl, &label, &cancel).await {
+            Ok(resolved) => resolved,
+            Err(upstream_err) => {
+                // Upstream registry timed out or is unreachable: ask Hopper for
+                // the latest prior release it already holds over the LAN.
+                let fallback_name = purl
+                    .qualifier("file_name")
+                    .or_else(|| (purl.typ() == "pypi").then_some(label.as_str()));
+                if let Ok(Some(found)) = shared
+                    .hopper
+                    .drift_predecessor(&current_purl, fallback_name)
+                    .await
+                    && found.held
+                    && !found.sha256.is_empty()
+                    && found.sha256 != sha256
+                {
+                    check_cancelled(&cancel)?;
+                    let name = if !found.file_name.is_empty() {
+                        found.file_name.clone()
+                    } else {
+                        label.clone()
+                    };
+                    let locator = if !found.purl.is_empty() {
+                        found.purl.clone()
+                    } else {
+                        current_purl.clone()
+                    };
+                    if let Ok(artifact) = from_hopper(&shared, &found, &name).await {
+                        drop(fetch_permit);
+                        tracing::debug!(
+                            purl = %current_purl,
+                            baseline_sha256 = %found.sha256,
+                            "resolved drift predecessor from Hopper after upstream failure"
+                        );
+                        let mut baseline = Baseline {
+                            artifact,
+                            name,
+                            locator,
+                            sha256: found.sha256.clone(),
+                            url: String::new(),
+                            stamp: refresh.then_some(found),
+                            current_purl,
+                            analyzed: None,
+                        };
+                        baseline.analyzed = maybe_analyze_parallel(
+                            &shared, &resources, &baseline, follow, revision, &cancel,
+                        )
+                        .await;
+                        return Ok(Some(baseline));
+                    }
+                }
+                return Err(upstream_err);
+            }
+        };
+        let Some(Previous {
+            locator,
+            candidate,
+            fallback_file_name,
+            hopper_only,
+        }) = resolved
+        else {
             return Ok(None);
         };
         check_cancelled(&cancel)?;
@@ -170,59 +228,73 @@ pub(super) fn start(
                 Ok(found) => stamp = Some(found),
                 Err(error) => tracing::debug!(%locator, %error, "baseline stamp unavailable"),
             }
-            if let Some(found) = stamp.as_ref()
-                && found.held
-                && found.sha256 != sha256
-            {
-                check_cancelled(&cancel)?;
-                match from_hopper(&shared, found, &candidate.file_name).await {
-                    Ok(artifact) => {
-                        return Ok(Some(Baseline {
-                            artifact,
-                            name: candidate.file_name.clone(),
-                            locator,
-                            sha256: found.sha256.clone(),
-                            url: candidate.url.clone(),
-                            stamp: if refresh { stamp } else { None },
-                            current_purl,
-                        }));
-                    }
-                    Err(error) => {
-                        tracing::debug!(%locator, %error, "baseline unavailable from Hopper")
-                    }
+        } else {
+            // Even when upstream release metadata timed out or failed, Hopper
+            // may already hold this predecessor release by PURL (and expected
+            // filename for multi-artifact ecosystems like PyPI).
+            let mut query = vec![("purl", locator.as_str())];
+            if let Some(name) = fallback_file_name.as_deref() {
+                query.push(("file_name", name));
+            }
+            match shared.hopper.drift_artifact(&query).await {
+                Ok(found) => stamp = Some(found),
+                Err(error) => tracing::debug!(%locator, %error, "baseline stamp unavailable"),
+            }
+        }
+        if let Some(found) = stamp.as_ref()
+            && found.held
+            && !found.sha256.is_empty()
+            && found.sha256 != sha256
+        {
+            check_cancelled(&cancel)?;
+            let name = candidate
+                .as_ref()
+                .map(|c| c.file_name.as_str())
+                .filter(|name| !name.is_empty())
+                .or_else(|| (!found.file_name.is_empty()).then_some(found.file_name.as_str()))
+                .or(fallback_file_name.as_deref())
+                .unwrap_or(&label)
+                .to_owned();
+            match from_hopper(&shared, found, &name).await {
+                Ok(artifact) => {
+                    drop(fetch_permit);
+                    let mut baseline = Baseline {
+                        artifact,
+                        name,
+                        locator,
+                        sha256: found.sha256.clone(),
+                        url: candidate.map(|c| c.url).unwrap_or_default(),
+                        stamp: if refresh { stamp } else { None },
+                        current_purl,
+                        analyzed: None,
+                    };
+                    baseline.analyzed = maybe_analyze_parallel(
+                        &shared, &resources, &baseline, follow, revision, &cancel,
+                    )
+                    .await;
+                    return Ok(Some(baseline));
+                }
+                Err(error) => {
+                    tracing::debug!(%locator, %error, "baseline unavailable from Hopper")
                 }
             }
         }
 
+        if hopper_only {
+            anyhow::bail!(
+                "upstream release metadata unavailable and predecessor not held in Hopper"
+            );
+        }
+
         // Fletch verifies the artifact and reuses a cached blob when it has one.
         check_cancelled(&cancel)?;
-        let spool = Arc::clone(&shared.spool);
-        let fetch_cancel = Arc::clone(&cancel);
-        let mut baseline = tokio::task::spawn_blocking(move || {
-            let target = RefLocator::Purl(locator.clone());
-            scan::fetch::fetch_with(target, |name, record, body| {
-                check_cancelled(&fetch_cancel).map_err(io::Error::other)?;
-                let size = record
-                    .size
-                    .ok_or_else(|| io::Error::other("baseline size is unavailable"))?;
-                let sha256 = record
-                    .content_sha256
-                    .clone()
-                    .ok_or_else(|| io::Error::other("baseline digest is unavailable"))?;
-                let artifact = Staged::write(&spool, name, size, body)?;
-                Ok(Baseline {
-                    artifact,
-                    name: name.to_owned(),
-                    locator,
-                    sha256,
-                    url: record.source_url().unwrap_or_default().to_owned(),
-                    stamp: None,
-                    current_purl,
-                })
-            })
-        })
-        .await??;
+        let mut baseline =
+            fetch_baseline_with_retry(&shared.spool, locator, current_purl, &cancel).await?;
+        drop(fetch_permit);
         check_cancelled(&cancel)?;
+        if baseline.sha256 == sha256 {
+            return Ok(None);
+        }
         if refresh {
             baseline.stamp = stamp.filter(|found| found.sha256 == baseline.sha256);
             if baseline.stamp.is_none() {
@@ -240,8 +312,135 @@ pub(super) fn start(
                 }
             }
         }
+        baseline.analyzed =
+            maybe_analyze_parallel(&shared, &resources, &baseline, follow, revision, &cancel).await;
         Ok(Some(baseline))
     })))
+}
+
+async fn acquire_fetch_permit(
+    gate: &Arc<tokio::sync::Semaphore>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    tokio::select! {
+        permit = Arc::clone(gate).acquire_owned() => permit.context("drift fetch gate closed"),
+        () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
+    }
+}
+
+async fn maybe_analyze_parallel(
+    shared: &Arc<WorkerShared>,
+    resources: &Arc<ModelResources>,
+    baseline: &Baseline,
+    follow: FetchPolicy,
+    revision: i64,
+    cancel: &Arc<AtomicBool>,
+) -> Option<(cleave::AnalysisReport, std::time::Instant)> {
+    if check_cancelled(cancel).is_err() || cleave::cache::traits_revision_fingerprint() != revision
+    {
+        return None;
+    }
+    let baseline_size = baseline.artifact.reservation.size;
+    let permit = shared.cleave_gate.try_admit(baseline_size)?;
+    let on_disk_bytes = i64::try_from(baseline_size).unwrap_or(i64::MAX);
+    let admission = shared.admission.try_admit(
+        Arc::from(baseline.sha256.as_str()),
+        Arc::from(baseline.name.as_str()),
+        Arc::from(""),
+        on_disk_bytes,
+        None,
+    )?;
+    let path = baseline.artifact.file.to_path_buf();
+    let name = baseline.name.clone();
+    let expected_sha256 = baseline.sha256.clone();
+    let resources = Arc::clone(resources);
+    let cancel = Arc::clone(cancel);
+    let slow_rule_ms = shared.slow_rule_ms;
+    let started = std::time::Instant::now();
+    let report = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _admission = admission;
+        let analysis = Analysis {
+            cancellation: Some(&cancel),
+            upload: true,
+            background: true,
+            follow,
+            ..Analysis::new(&name, &resources, slow_rule_ms)
+        };
+        analyze_file(&path, &analysis)
+    })
+    .await;
+    match report {
+        Ok(Ok(old)) if old.target.sha256 == expected_sha256 => {
+            tracing::debug!(sha256 = %expected_sha256, "analyzed drift baseline simultaneously");
+            Some((old, started))
+        }
+        Ok(Ok(_)) => {
+            tracing::warn!(sha256 = %expected_sha256, "parallel baseline analysis digest changed");
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(sha256 = %expected_sha256, %error, "parallel baseline analysis unavailable; falling back to serial");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(sha256 = %expected_sha256, %error, "parallel baseline task join failed; falling back to serial");
+            None
+        }
+    }
+}
+
+async fn fetch_baseline_with_retry(
+    spool: &Arc<SpoolState>,
+    locator: String,
+    current_purl: String,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Baseline> {
+    let mut attempt = 0;
+    loop {
+        check_cancelled(cancel)?;
+        let spool = Arc::clone(spool);
+        let fetch_cancel = Arc::clone(cancel);
+        let locator_attempt = locator.clone();
+        let current_attempt = current_purl.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            let target = RefLocator::Purl(locator_attempt.clone());
+            scan::fetch::fetch_with(target, |name, record, body| {
+                check_cancelled(&fetch_cancel).map_err(io::Error::other)?;
+                let size = record
+                    .size
+                    .ok_or_else(|| io::Error::other("baseline size is unavailable"))?;
+                let sha256 = record
+                    .content_sha256
+                    .clone()
+                    .ok_or_else(|| io::Error::other("baseline digest is unavailable"))?;
+                let artifact = Staged::write(&spool, name, size, body)?;
+                Ok(Baseline {
+                    artifact,
+                    name: name.to_owned(),
+                    locator: locator_attempt,
+                    sha256,
+                    url: record.source_url().unwrap_or_default().to_owned(),
+                    stamp: None,
+                    current_purl: current_attempt,
+                    analyzed: None,
+                })
+            })
+        })
+        .await?;
+        match fetched {
+            Ok(baseline) => return Ok(baseline),
+            Err(error)
+                if is_transient_registry_error(&error) && attempt < REGISTRY_RETRY_DELAYS.len() =>
+            {
+                let delay = retry_delay(attempt, &locator);
+                attempt += 1;
+                tracing::debug!(%locator, attempt, %error, "transient baseline fetch failure; retrying");
+                sleep_unless_cancelled(delay, cancel).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn from_hopper(
@@ -273,9 +472,10 @@ pub(super) fn observe(
     analysis: Analysis<'_>,
     input: Input<'_>,
     current: (cleave::diff::DiffInput, i64),
+    hold: Option<CpuHold>,
     result: &mut ScanResult,
 ) -> Option<Refresh> {
-    match compare(shared, preparation, analysis, input, current, result) {
+    match compare(shared, preparation, analysis, input, current, hold, result) {
         Ok(refresh) => refresh,
         Err(error) => {
             tracing::info!(sha256 = %result.sha256, error = %format_args!("{error:#}"), "drift comparison unavailable");
@@ -290,6 +490,7 @@ fn compare(
     mut analysis: Analysis<'_>,
     input: Input<'_>,
     current: (cleave::diff::DiffInput, i64),
+    mut hold: Option<CpuHold>,
     result: &mut ScanResult,
 ) -> Result<Option<Refresh>> {
     let (report, revision) = current;
@@ -312,13 +513,24 @@ fn compare(
     let runtime = tokio::runtime::Handle::current();
     check_cancelled(cancel)?;
     mark("drift:baseline");
-    let Some(baseline) = runtime.block_on(async {
+    let baseline = runtime.block_on(async {
+        if hold.is_some() {
+            tokio::select! {
+                biased;
+                ready = &mut preparation.0 => return ready?,
+                () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
+                () = tokio::time::sleep(HOLD_WAIT) => {}
+            }
+            // Baseline prep is still waiting on network I/O or finishing its
+            // own parallel cleave; release our CPU hold while we wait.
+            drop(hold.take());
+        }
         tokio::select! {
             ready = &mut preparation.0 => ready?,
             () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
         }
-    })?
-    else {
+    })?;
+    let Some(baseline) = baseline else {
         return Ok(None);
     };
     if baseline.sha256 == result.sha256 {
@@ -333,27 +545,52 @@ fn compare(
     let baseline_size = baseline.artifact.reservation.size;
     let size = result.size_bytes.saturating_add(baseline_size);
     let on_disk_bytes = i64::try_from(size).unwrap_or(i64::MAX);
-    mark("drift:admission");
-    let (permit, admission) = runtime.block_on(async {
-        tokio::select! {
-            result = async {
-                // Only the baseline is analyzed here; routing on its own size
-                // keeps <=1 MiB baselines in the small lane instead of bumping
-                // 512 KiB-1 MiB pairs into the congested whale gate.
-                let permit = shared.cleave_gate.admit(baseline_size).await?;
-                let admission = shared.admission.admit(
-                    Arc::from(result.sha256.as_str()),
-                    Arc::from(analysis.label),
-                    Arc::from(result.file_type.as_str()),
-                    on_disk_bytes,
-                    None,
-                ).await;
-                Ok::<_, anyhow::Error>((permit, admission))
-            } => result,
-            () = tokio::time::sleep(ADMISSION_WAIT) => anyhow::bail!("drift admission timed out"),
-            () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
+    let baseline_analysis = || Analysis {
+        cancellation: Some(cancel),
+        upload: true,
+        background: true,
+        follow: analysis.follow,
+        ..Analysis::new(&baseline.name, analysis.resources, analysis.slow_rule_ms)
+    };
+    let (old, started) = if let Some(pre) = baseline.analyzed {
+        pre
+    } else {
+        // When we kept the primary job's CPU hold, analyze the baseline
+        // serially under it with zero re-admission delay. If the hold was
+        // released during a slow baseline download, re-enter via the priority
+        // drift lane so we do not queue behind hundreds of newly claimed jobs.
+        if hold.is_none() {
+            mark("drift:admission");
+            hold = Some(runtime.block_on(async {
+                tokio::select! {
+                    admitted = async {
+                        let permit = shared.cleave_gate.admit_drift(baseline_size).await?;
+                        let admission = shared.admission.admit(
+                            Arc::from(result.sha256.as_str()),
+                            Arc::from(analysis.label),
+                            Arc::from(result.file_type.as_str()),
+                            on_disk_bytes,
+                            None,
+                        ).await;
+                        Ok::<_, anyhow::Error>(CpuHold {
+                            _permit: permit,
+                            _admission: admission,
+                        })
+                    } => admitted,
+                    () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
+                }
+            })?);
         }
-    })?;
+        let started = std::time::Instant::now();
+        check_revision()?;
+        mark("drift:analyze-baseline");
+        let old = analyze_file(old_path, &baseline_analysis())?;
+        anyhow::ensure!(
+            old.target.sha256 == baseline.sha256,
+            "baseline analysis digest changed"
+        );
+        (old, started)
+    };
     let new = match input {
         Input::Path(_) => None,
         Input::Bytes { bytes, name } => Some(Staged::write(
@@ -371,26 +608,11 @@ fn compare(
             .file
             .as_ref(),
     };
-    let started = std::time::Instant::now();
-    let baseline_analysis = || Analysis {
-        cancellation: Some(cancel),
-        upload: true,
-        background: true,
-        follow: analysis.follow,
-        ..Analysis::new(&baseline.name, analysis.resources, analysis.slow_rule_ms)
-    };
-    check_revision()?;
-    mark("drift:analyze-baseline");
-    let old = analyze_file(old_path, &baseline_analysis())?;
-    anyhow::ensure!(
-        old.target.sha256 == baseline.sha256,
-        "baseline analysis digest changed"
-    );
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let action = baseline
+    let needs_refresh = baseline
         .stamp
         .as_ref()
-        .map_or(Action::Skip, |stamp| stamp.action(doc.ruleset(), now));
+        .is_some_and(|stamp| stamp.needs_refresh(doc.ruleset(), now));
 
     // Both reports already exist. Build the comparison before giving the old
     // report to the ordinary classifier on the refresh path.
@@ -410,15 +632,16 @@ fn compare(
         report,
     )?;
     check_revision()?;
-    let refresh = if action == Action::Renew && check_cancelled(cancel).is_ok() {
+    let refresh = if needs_refresh && check_cancelled(cancel).is_ok() {
         mark("drift:classify-baseline");
         match classify_analyzed_file(
             old_path,
             old,
             Analysis {
                 // Defer a standalone LLM pass as for any worker-owned
-                // classification. The pair holds its permit until drift is
-                // ready to release it.
+                // classification; Hopper's describe queue handles admitted
+                // samples via scans.llm_admission. The pair holds its permit
+                // until drift is ready to release it.
                 cpu_lease: Some(Box::new(|| {})),
                 ..baseline_analysis()
             },
@@ -446,8 +669,7 @@ fn compare(
             result.size_bytes,
             Analysis {
                 cpu_lease: Some(Box::new(move || {
-                    drop(permit);
-                    drop(admission);
+                    drop(hold);
                 })),
                 ..analysis
             },
@@ -457,12 +679,11 @@ fn compare(
             tracing::info!(sha256 = %result.sha256, %error, "drift opinion unavailable");
         }
     }
-    if action == Action::Discover {
-        check_cancelled(cancel)?;
-    } else if refresh.is_none() {
+    if !needs_refresh {
         return Ok(None);
     }
-    if baseline.stamp.is_some_and(|stamp| stamp.held) {
+    let held = baseline.stamp.is_some_and(|stamp| stamp.held);
+    if held {
         return Ok(refresh.map(|result| {
             Refresh::Renew(Box::new(Verdict {
                 result,
@@ -471,10 +692,12 @@ fn compare(
             }))
         }));
     }
+    check_cancelled(cancel)?;
 
-    // A discovery carries only bytes and provenance, so Hopper runs a
-    // normal first scan with its own LLM admission. A stale verdict can be
-    // renewed in place even if Hopper also needs its bytes restored.
+    // Upload the baseline bytes alongside the classified result we already
+    // computed, so Hopper immediately holds both the artifact and its cleave
+    // report (and queues standalone LLM via scans.llm_admission when needed).
+    // If classification failed, still upload the bytes so Hopper ingests them.
     let stamp = refresh.as_ref().unwrap_or(result);
     let version = stamp.version.clone();
     let analyzed_at = stamp.analyzed_at.clone();
@@ -531,6 +754,35 @@ impl Refresh {
 }
 
 impl Hopper {
+    async fn drift_predecessor(
+        &self,
+        purl: &str,
+        file_name: Option<&str>,
+    ) -> Result<Option<BaselineArtifact>> {
+        let mut query = vec![("purl", purl), ("predecessor", "1")];
+        if let Some(name) = file_name.filter(|name| !name.is_empty()) {
+            query.push(("file_name", name));
+        }
+        let response = self
+            .get(self.url(["v1", "lookup"]))
+            .query(&query)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::BAD_REQUEST
+        ) {
+            return Ok(None);
+        }
+        let body = read_capped(response.error_for_status()?, 4096).await?;
+        let artifact: BaselineArtifact = serde_json::from_slice(&body)?;
+        if super::sha256_from_hex(&artifact.sha256).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(artifact))
+    }
+
     async fn drift_artifact_by_digest(&self, sha: &str) -> Result<BaselineArtifact> {
         anyhow::ensure!(
             super::sha256_from_hex(sha).is_some(),
@@ -569,6 +821,86 @@ impl Hopper {
 struct Previous {
     locator: String,
     candidate: Option<ArtifactCandidate>,
+    fallback_file_name: Option<String>,
+    /// True when upstream release metadata failed for a multi-artifact release:
+    /// we can still use Hopper's exact `(purl, file_name)` copy, but must not
+    /// fall back to fetching an arbitrary preferred asset upstream.
+    hopper_only: bool,
+}
+
+async fn predecessor_with_retry(
+    purl: &Purl,
+    label: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<Previous>> {
+    let mut attempt = 0;
+    let key = purl.to_string();
+    loop {
+        check_cancelled(cancel)?;
+        let purl_attempt = purl.clone();
+        let label_attempt = label.to_owned();
+        let resolved =
+            tokio::task::spawn_blocking(move || predecessor(&purl_attempt, &label_attempt)).await?;
+        match resolved {
+            Ok(previous) => return Ok(previous),
+            Err(error)
+                if is_transient_registry_error(&error) && attempt < REGISTRY_RETRY_DELAYS.len() =>
+            {
+                let delay = retry_delay(attempt, &key);
+                attempt += 1;
+                tracing::debug!(purl = %key, attempt, %error, "transient predecessor lookup failure; retrying");
+                sleep_unless_cancelled(delay, cancel).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Whether an upstream registry/fetch error looks transient (timeout, reset,
+/// 5xx, rate limit) and is worth a short retry.
+fn is_transient_registry_error(error: &anyhow::Error) -> bool {
+    if matches!(
+        error.downcast_ref::<ResolveError>(),
+        Some(ResolveError::Unresolved(
+            fletch::fetch::Unresolved::Unsupported | fletch::fetch::Unresolved::NoRelease
+        ))
+    ) {
+        return false;
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "temporarily unavailable",
+        "429",
+        "502",
+        "503",
+        "504",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn retry_delay(attempt: usize, key: &str) -> Duration {
+    let base = REGISTRY_RETRY_DELAYS
+        .get(attempt)
+        .copied()
+        .unwrap_or(Duration::from_secs(1));
+    // Deterministic small jitter (0..128ms) spread across concurrent packages.
+    let jitter_ms = key.bytes().fold(0_u64, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u64::from(b))
+    }) & 0x7f;
+    base + Duration::from_millis(jitter_ms)
+}
+
+async fn sleep_unless_cancelled(delay: Duration, cancel: &AtomicBool) -> Result<()> {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => check_cancelled(cancel),
+        () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
+    }
 }
 
 /// Select the prior version through fletch, carrying selectors which identify
@@ -614,21 +946,51 @@ fn predecessor(purl: &Purl, name: &str) -> Result<Option<Previous>> {
                     .into_iter()
                     .find(|candidate| candidate.preferred)
             });
-        return Ok(Some(Previous { locator, candidate }));
+        return Ok(Some(Previous {
+            locator,
+            candidate,
+            fallback_file_name: None,
+            hopper_only: false,
+        }));
     };
     let Some(shape) = filename.rsplit_once(version) else {
         return Ok(None);
     };
     let old_version = previous.version().context("predecessor has no version")?;
-    let artifacts = scan::fetch::release_artifacts(&previous.to_string())?;
-    Ok(
-        counterpart(artifacts, old_version, shape, &selectors).and_then(|candidate| {
-            Some(Previous {
-                locator: candidate.artifact_purl.clone()?,
-                candidate: Some(candidate),
-            })
-        }),
-    )
+    let expected_name = expected_predecessor_filename(shape, old_version);
+    match scan::fetch::release_artifacts(&previous.to_string()) {
+        Ok(artifacts) => Ok(
+            counterpart(artifacts, old_version, shape, &selectors).and_then(|candidate| {
+                Some(Previous {
+                    locator: candidate.artifact_purl.clone()?,
+                    candidate: Some(candidate),
+                    fallback_file_name: Some(expected_name.clone()),
+                    hopper_only: false,
+                })
+            }),
+        ),
+        Err(error) if is_transient_registry_error(&error) => {
+            // Fall back to Hopper's copy of the predecessor by PURL + expected
+            // filename if upstream release metadata is temporarily unreachable.
+            tracing::debug!(
+                purl = %previous,
+                file_name = %expected_name,
+                %error,
+                "upstream release artifacts unavailable; falling back to Hopper lookup"
+            );
+            Ok(Some(Previous {
+                locator: previous.to_string(),
+                candidate: None,
+                fallback_file_name: Some(expected_name),
+                hopper_only: true,
+            }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn expected_predecessor_filename(shape: (&str, &str), old_version: &str) -> String {
+    format!("{}{old_version}{}", shape.0, shape.1)
 }
 
 fn counterpart(
@@ -731,15 +1093,15 @@ mod tests {
     }
 
     #[test]
-    fn first_scan_belongs_to_hopper_and_only_stale_results_are_renewed() {
+    fn unanalyzed_or_stale_baselines_are_refreshed_while_fresh_ones_are_skipped() {
         let mut stamp = BaselineArtifact::default();
-        assert_eq!(stamp.action("current", 0), Action::Discover);
+        assert!(stamp.needs_refresh("current", 0));
         stamp.held = true;
-        assert_eq!(stamp.action("current", 0), Action::Skip);
+        assert!(stamp.needs_refresh("current", 0));
         stamp.has_result = true;
-        assert_eq!(stamp.action("current", 0), Action::Renew);
+        assert!(stamp.needs_refresh("current", 0));
         stamp.traits_version = Some("current".into());
-        assert_eq!(stamp.action("current", 0), Action::Skip);
+        assert!(!stamp.needs_refresh("current", 0));
     }
 
     #[test]
@@ -810,6 +1172,76 @@ mod tests {
         assert!(Staged::write(&spool, "package.tgz", 2, &mut bytes.as_slice()).is_err());
         assert_eq!(spool.used.load(Ordering::Acquire), 0);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn transient_registry_error_classification_filters_permanent_failures() {
+        assert!(is_transient_registry_error(&anyhow::anyhow!(
+            "registry read failed: timed out"
+        )));
+        assert!(is_transient_registry_error(&anyhow::anyhow!(
+            "HTTP 503 Service Unavailable"
+        )));
+        assert!(is_transient_registry_error(&anyhow::anyhow!(
+            "connection reset by peer"
+        )));
+        assert!(!is_transient_registry_error(&anyhow::anyhow!(
+            "HTTP 404 Not Found"
+        )));
+        assert!(!is_transient_registry_error(&anyhow::Error::new(
+            ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease)
+        )));
+        assert!(!is_transient_registry_error(&anyhow::Error::new(
+            ResolveError::Unresolved(fletch::fetch::Unresolved::Unsupported)
+        )));
+    }
+
+    #[test]
+    fn expected_predecessor_filename_replaces_the_version_token() {
+        let shape = "example-2.0.0-cp311-none-any.whl"
+            .rsplit_once("2.0.0")
+            .expect("version present");
+        assert_eq!(
+            expected_predecessor_filename(shape, "1.9.0"),
+            "example-1.9.0-cp311-none-any.whl"
+        );
+    }
+
+    #[test]
+    fn retry_delay_is_bounded_and_deterministic() {
+        let d0 = retry_delay(0, "pkg:nuget/ScoutWall@1.3.2");
+        let d1 = retry_delay(1, "pkg:nuget/ScoutWall@1.3.2");
+        assert_eq!(d0, retry_delay(0, "pkg:nuget/ScoutWall@1.3.2"));
+        assert!(d0 >= REGISTRY_RETRY_DELAYS[0]);
+        assert!(d0 < REGISTRY_RETRY_DELAYS[0] + Duration::from_millis(128));
+        assert!(d1 >= REGISTRY_RETRY_DELAYS[1]);
+        assert!(d1 < REGISTRY_RETRY_DELAYS[1] + Duration::from_millis(128));
+    }
+
+    #[test]
+    fn baseline_artifact_decodes_optional_purl_for_predecessor_lookup() -> Result<()> {
+        let with_purl: BaselineArtifact = serde_json::from_value(serde_json::json!({
+            "sha256": "c1549613c6342a6257d6df284e72fde9647846e3180bb6703b94790e7b5ca899",
+            "purl": "pkg:nuget/ScoutWall@1.3.1",
+            "file_name": "scoutwall.1.3.1.nupkg",
+            "size": 268020,
+            "held": true,
+            "has_result": true
+        }))?;
+        assert_eq!(with_purl.purl, "pkg:nuget/ScoutWall@1.3.1");
+        assert_eq!(with_purl.file_name, "scoutwall.1.3.1.nupkg");
+        assert!(with_purl.held);
+        assert!(with_purl.has_result);
+
+        let without_purl: BaselineArtifact = serde_json::from_value(serde_json::json!({
+            "sha256": "c1549613c6342a6257d6df284e72fde9647846e3180bb6703b94790e7b5ca899",
+            "size": 268020,
+            "held": true,
+            "has_result": false
+        }))?;
+        assert!(without_purl.purl.is_empty());
+        assert!(without_purl.file_name.is_empty());
         Ok(())
     }
 }
