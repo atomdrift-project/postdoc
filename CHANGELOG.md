@@ -2,6 +2,27 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.6.0 (2026-12-28)
+
+### Features
+
+- Breaking: deploys now require ClamAV by default; set `SCANNERS=none` if you really want to skip it.
+- Deploys now manage `freshclam` on Linux, FreeBSD, macOS and Windows, and fail if signatures stay older than 48 hours.
+- ClamAV now works on Windows and over TCP, speaking to `clamd` on loopback port 3310 or any configured address.
+
+### Fixes
+
+- ClamAV's Adware, Packed, Tool and Joke signatures now report `suspicious` instead of hostile, matching its other noisy hedges.
+- Transient `clamd` socket errors during database reloads now retry once, and cancelled jobs stop streaming immediately.
+- Unanalyzed drift predecessors now upload bytes only, leaving their first verdict to hopper without triggering another predecessor lookup.
+- Forced rescans now compare against the predecessor without refreshing it, fixing an inverted check on `forced_rescan` jobs.
+
+### Optimizations
+
+- ClamAV now streams and scans covered artifacts in parallel with native analysis instead of waiting for scan to finish.
+- ClamAV skips source code, scripts, configs and source-package ecosystems without touching `clamd`, scanning only formats it actually covers.
+- Cached `VERSION` replies for 60 seconds and 256 KiB stream chunks cut redundant sockets and syscalls per ClamAV scan.
+
 ## 1.5.0 (2026-12-27)
 
 ### Features
