@@ -187,9 +187,10 @@ function Get-ClamdDbStatus([string]$Addr, [int]$Port, [double]$MaxAgeHours) {
         return @{ Fresh = $false; Info = "no database version in reply: $reply" }
     }
     $dateText = ($parts[2].Trim() -replace '\s+', ' ')
-    $formats = @('ddd MMM d HH:mm:ss yyyy', 'ddd MMM dd HH:mm:ss yyyy')
     $parsed = [DateTime]::MinValue
-    if (-not [DateTime]::TryParseExact($dateText, $formats, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {
+    # Single 'd' matches both 1- and 2-digit days in .NET; passing a scalar
+    # [string] avoids PowerShell coercing an object[] array into a joined string.
+    if (-not [DateTime]::TryParseExact($dateText, 'ddd MMM d HH:mm:ss yyyy', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {
         return @{ Fresh = $false; Info = "unparseable database timestamp in reply: $reply" }
     }
     $ageHours = ([DateTime]::Now - $parsed).TotalHours

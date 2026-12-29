@@ -11,9 +11,10 @@
 //! and installers. Source files, configs, media and source-package ecosystems
 //! are skipped without touching the socket.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -244,10 +245,11 @@ fn tcp_endpoint(conf: &str) -> Option<String> {
 ///
 /// ClamAV's official rules are overwhelmingly PE (~92%), with meaningful
 /// coverage of Office documents (~3.6%), PDF (~1.5%), ELF (~1.1%, active in
-/// daily.cvd), Mach-O (~0.9%), Android APKs (~0.4%), and containers it unpacks
-/// to reach those formats. Source code, scripts, configs, media, and source
-/// package ecosystems (npm, PyPI, crates, gems, Go modules) have near-zero
-/// coverage and are skipped.
+/// daily.cvd), Mach-O (~0.9%), Android APKs (~0.4%), and binary installers.
+/// Generic archive formats (`zip`, `tar.gz`, `7z`, `rar`, etc.) and source
+/// package ecosystems (`npm`, `whl`, `crate`, `gem`, etc.) are NOT listed here:
+/// they are scanned if and only if cleave finds a covered member inside them
+/// (see `Scanners::record_all`), so source-only packages incur zero overhead.
 pub(in crate::scanners) fn supported(file_type: &str) -> bool {
     matches!(
         file_type,
@@ -257,19 +259,17 @@ pub(in crate::scanners) fn supported(file_type: &str) -> bool {
             | "ole_doc" | "ooxml" | "rtf" | "pdf" | "chm"
             // Installers, binary packages & Windows shortcuts
             | "msi" | "cab" | "dmg" | "pkg_macos" | "iso" | "apk_android" | "deb" | "rpm" | "nupkg" | "lnk"
-            // Generic archives & compressed payloads (may carry binaries/docs)
-            | "zip" | "rar" | "7z" | "tar" | "tar.gz" | "tar.bz2" | "tar.xz" | "gz" | "bz2" | "xz"
     )
 }
 
-/// Whether `input` is worth streaming to clamd in parallel with native
-/// analysis, before `ScanResult::file_type` is known.
+/// Whether `input` is a direct covered binary/document format worth streaming
+/// to clamd in parallel with native analysis, before `ScanResult::file_type`
+/// is known.
 ///
-/// When `file_type_hint` is already specific (e.g. from hopper's job metadata),
-/// it decides directly. Otherwise the first 512 bytes are sniffed for covered
-/// binary, document, or archive magic. Any format with late magic (such as ISO
-/// or DMG) that returns `false` here is still scanned afterwards when native
-/// analysis reports a [`supported`] file type.
+/// Generic archives and source packages return `false` here so pure-source
+/// archives (such as npm/PyPI packages) incur zero ClamAV overhead; if cleave
+/// finds a covered member (e.g. PE or ELF) inside any archive or package,
+/// `Scanners::record_all` streams it to clamd after native analysis.
 pub(in crate::scanners) fn should_prescan(input: Input<'_>, file_type_hint: Option<&str>) -> bool {
     if let Some(hint) = file_type_hint
         && !hint.is_empty()
@@ -277,35 +277,25 @@ pub(in crate::scanners) fn should_prescan(input: Input<'_>, file_type_hint: Opti
     {
         return supported(hint);
     }
-    let mut buf = [0u8; 512];
-    let (head, name) = match input {
-        Input::Bytes { bytes, name } => {
+    let mut buf = [0u8; 64];
+    let head = match input {
+        Input::Bytes { bytes, .. } => {
             let n = bytes.len().min(buf.len());
-            (bytes.get(..n).unwrap_or_default(), name)
+            bytes.get(..n).unwrap_or_default()
         }
         Input::Path(path) => {
             let Ok(mut file) = std::fs::File::open(path) else {
                 return false;
             };
             let n = std::io::Read::read(&mut file, &mut buf).unwrap_or(0);
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            (buf.get(..n).unwrap_or_default(), name)
+            buf.get(..n).unwrap_or_default()
         }
     };
-    looks_like_covered_magic(head, name)
+    looks_like_covered_magic(head)
 }
 
-fn looks_like_covered_magic(head: &[u8], name: &str) -> bool {
+fn looks_like_covered_magic(head: &[u8]) -> bool {
     if head.len() < 2 {
-        return false;
-    }
-    // Skip zip/gzip-backed source ecosystems by extension when no hint was given.
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".whl")
-        || lower.ends_with(".jar")
-        || lower.ends_with(".crate")
-        || lower.ends_with(".gem")
-    {
         return false;
     }
     head.starts_with(b"MZ")
@@ -316,23 +306,15 @@ fn looks_like_covered_magic(head: &[u8], name: &str) -> bool {
         || head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
         || head.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
         || head.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
-        || head.starts_with(b"PK\x03\x04")
-        || head.starts_with(b"PK\x05\x06")
         || head.starts_with(&[0xd0, 0xcf, 0x11, 0xe0])
         || head.starts_with(b"%PDF-")
         || head.starts_with(b"{\\rtf")
         || head.starts_with(b"ITSF")
         || head.starts_with(b"MSCF")
-        || head.starts_with(b"Rar!")
-        || head.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])
-        || head.starts_with(&[0x1f, 0x8b])
-        || head.starts_with(b"BZh")
-        || head.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
         || head.starts_with(b"!<arch>\n")
         || head.starts_with(&[0xed, 0xab, 0xee, 0xdb])
         || head.starts_with(&[0x4c, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00])
         || head.starts_with(b"xar!")
-        || head.get(257..262) == Some(b"ustar")
 }
 
 /// Longest a clamd exchange may go without progress. A stalled daemon
@@ -354,6 +336,14 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 /// INSTREAM chunk size. clamd takes any size up to its
 /// `StreamMaxLength`; 256 KiB keeps syscalls low while staying L2-friendly.
 const CLAMD_CHUNK: usize = 256 * 1024;
+
+/// Maximum number of embedded members scanned per archive, so a pathological
+/// archive with thousands of binaries cannot monopolize clamd.
+const MAX_ARCHIVE_MEMBERS: usize = 64;
+
+/// Maximum bytes extracted for a single embedded archive member (matches
+/// `cleave::ArchiveMembers`'s 64 MiB cap).
+const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
 
 enum ClamdStream {
     #[cfg(unix)]
@@ -400,6 +390,14 @@ impl ClamAv {
                 Ok(ClamdStream::Unix(stream))
             }
             Endpoint::Tcp(addr) => {
+                // Fast path: IP literal (e.g. `127.0.0.1:3310`) skips resolver overhead.
+                if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
+                    let stream = TcpStream::connect_timeout(&sock_addr, TCP_CONNECT_TIMEOUT)?;
+                    let _ = stream.set_nodelay(true);
+                    stream.set_read_timeout(Some(CLAMD_TIMEOUT))?;
+                    stream.set_write_timeout(Some(CLAMD_TIMEOUT))?;
+                    return Ok(ClamdStream::Tcp(stream));
+                }
                 let mut last_err = None;
                 for sock_addr in addr.to_socket_addrs()? {
                     match TcpStream::connect_timeout(&sock_addr, TCP_CONNECT_TIMEOUT) {
@@ -436,25 +434,32 @@ impl ClamAv {
     }
 
     /// Cached engine and database version, refreshed every [`VERSION_CACHE_TTL`].
+    /// Falls back to the last known version if a refresh transiently fails.
     fn cached_version(&self) -> io::Result<(String, String)> {
+        let mut stale = None;
         {
             let cache = self
                 .version_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((at, version)) = cache.as_ref()
-                && at.elapsed() < VERSION_CACHE_TTL
-            {
-                return Ok(version.clone());
+            if let Some((at, version)) = cache.as_ref() {
+                if at.elapsed() < VERSION_CACHE_TTL {
+                    return Ok(version.clone());
+                }
+                stale = Some(version.clone());
             }
         }
-        let fresh = self.version()?;
-        let mut cache = self
-            .version_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *cache = Some((Instant::now(), fresh.clone()));
-        Ok(fresh)
+        match self.version() {
+            Ok(fresh) => {
+                let mut cache = self
+                    .version_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *cache = Some((Instant::now(), fresh.clone()));
+                Ok(fresh)
+            }
+            Err(e) => stale.ok_or(e),
+        }
     }
 
     /// Stream `input` to clamd unconditionally and return its opinion,
@@ -475,6 +480,120 @@ impl ClamAv {
             fields.insert("db".to_owned(), db.into());
         }
         object
+    }
+
+    /// Extract and scan only the named archive `member_paths` (never the
+    /// archive wrapper itself), returning the worst opinion across the members
+    /// that could be extracted. Short-circuits on the first `hostile` hit.
+    ///
+    /// For in-memory ZIP, gzip-tar (`.tgz`/`.npm`), and plain tar archives,
+    /// members are extracted directly from memory with zero disk I/O. Other
+    /// formats (`.tar.xz`, `.tar.bz2`, `.tar.zst`, or on-disk archives) use
+    /// [`cleave::ArchiveMembers`].
+    pub(in crate::scanners) fn scan_members(
+        &self,
+        input: Input<'_>,
+        member_paths: &[&str],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Value> {
+        let wanted: Vec<&str> = member_paths
+            .iter()
+            .copied()
+            .filter(|p| !p.contains('!'))
+            .take(MAX_ARCHIVE_MEMBERS)
+            .collect();
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u8, Value)> = None;
+        let mut consider = |member_path: &str, bytes: &[u8]| -> bool {
+            let mut opinion = self.scan_raw(
+                Input::Bytes {
+                    bytes,
+                    name: member_path,
+                },
+                cancel,
+            );
+            let rank = opinion_rank(&opinion);
+            if rank >= 2
+                && let Some(fields) = opinion.as_object_mut()
+            {
+                fields.insert("member".to_owned(), bounded(member_path, MAX_ERROR).into());
+            }
+            if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                best = Some((rank, opinion));
+            }
+            rank == 3
+        };
+
+        if let Input::Bytes { bytes, .. } = input {
+            // Fast in-memory path for ZIP (wheels, zips, etc.) — zero disk I/O.
+            if bytes.starts_with(b"PK\x03\x04")
+                && let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes))
+            {
+                let mut buf = Vec::new();
+                for &member_path in &wanted {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    let Ok(entry) = zip.by_name(member_path) else {
+                        continue;
+                    };
+                    buf.clear();
+                    if entry.take(MAX_MEMBER_BYTES).read_to_end(&mut buf).is_err() {
+                        continue;
+                    }
+                    if consider(member_path, &buf) {
+                        break;
+                    }
+                }
+                return best.map(|(_, opinion)| opinion);
+            }
+            // Fast in-memory single-pass path for gzip-tar (.tgz/.npm) and plain tar — zero disk I/O.
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                let mut pending: HashSet<&str> = wanted.iter().copied().collect();
+                let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
+                if scan_tar_members(&mut tar, &mut pending, cancel, &mut consider) {
+                    return best.map(|(_, opinion)| opinion);
+                }
+            } else if bytes.get(257..262) == Some(b"ustar") {
+                let mut pending: HashSet<&str> = wanted.iter().copied().collect();
+                let mut tar = tar::Archive::new(Cursor::new(bytes));
+                if scan_tar_members(&mut tar, &mut pending, cancel, &mut consider) {
+                    return best.map(|(_, opinion)| opinion);
+                }
+            }
+        }
+
+        // On-disk archives or other compressed tar formats (.tar.xz, .tar.bz2, .tar.zst, APK).
+        let staged;
+        let archive_path = match input {
+            Input::Path(path) => path,
+            Input::Bytes { bytes, .. } => {
+                let mut tmp = tempfile::Builder::new()
+                    .prefix("postdoc-clamav-members")
+                    .tempfile()
+                    .ok()?;
+                if tmp.write_all(bytes).is_err() || tmp.flush().is_err() {
+                    return None;
+                }
+                staged = tmp;
+                staged.path()
+            }
+        };
+        let members = cleave::ArchiveMembers::open(archive_path).ok().flatten()?;
+        for &member_path in &wanted {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            let Ok(Some(bytes)) = members.member_view(member_path) else {
+                continue;
+            };
+            if consider(member_path, &bytes) {
+                break;
+            }
+        }
+        best.map(|(_, opinion)| opinion)
     }
 
     /// What ClamAV makes of `input`, an artifact of type `file_type`
@@ -522,14 +641,61 @@ impl ClamAv {
     }
 }
 
+/// Single-pass streaming extraction of `pending` member paths from a tar archive.
+/// Returns `true` if the stream was read as a valid tar (even if no entry matched).
+fn scan_tar_members<R: Read>(
+    archive: &mut tar::Archive<R>,
+    pending: &mut HashSet<&str>,
+    cancel: Option<&AtomicBool>,
+    consider: &mut impl FnMut(&str, &[u8]) -> bool,
+) -> bool {
+    let Ok(entries) = archive.entries() else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    for entry in entries {
+        if pending.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let Ok(entry) = entry else {
+            break;
+        };
+        let Ok(path) = entry.path() else {
+            continue;
+        };
+        let path_str = path.to_string_lossy();
+        let trimmed = path_str.trim_start_matches("./");
+        let matched = if pending.remove(path_str.as_ref()) {
+            Some(path_str.into_owned())
+        } else if pending.remove(trimmed) {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        };
+        let Some(member_path) = matched else {
+            continue;
+        };
+        buf.clear();
+        if entry.take(MAX_MEMBER_BYTES).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        if consider(&member_path, &buf) {
+            break;
+        }
+    }
+    true
+}
+
 /// `input` as one clamd `INSTREAM` command: length-prefixed chunks, then
-/// a zero-length one.
+/// a zero-length one. Uses a `BufWriter` so small files coalesce command,
+/// length prefix, payload, and terminator into a single write syscall.
 fn send_stream<S: Write>(
     stream: &mut S,
     input: Input<'_>,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
-    stream.write_all(b"zINSTREAM\0")?;
+    let mut out = BufWriter::with_capacity(CLAMD_CHUNK + 16, stream);
+    out.write_all(b"zINSTREAM\0")?;
     let check_cancel = || -> io::Result<()> {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -542,31 +708,28 @@ fn send_stream<S: Write>(
                 check_cancel()?;
                 let len = u32::try_from(chunk.len())
                     .map_err(|_too_long| io::Error::other("chunk over 4 GiB"))?;
-                stream.write_all(&len.to_be_bytes())?;
-                stream.write_all(chunk)?;
+                out.write_all(&len.to_be_bytes())?;
+                out.write_all(chunk)?;
             }
         }
         Input::Path(path) => {
             let mut file = std::fs::File::open(path)?;
-            // Single buffer holds the 4-byte length prefix + payload so
-            // each chunk is one write syscall.
-            let mut buf = vec![0u8; 4 + CLAMD_CHUNK];
+            let mut buf = vec![0u8; CLAMD_CHUNK];
             loop {
                 check_cancel()?;
-                let n = file.read(buf.get_mut(4..).unwrap_or_default())?;
+                let n = file.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
                 let len =
                     u32::try_from(n).map_err(|_too_long| io::Error::other("chunk over 4 GiB"))?;
-                if let Some(hdr) = buf.get_mut(..4) {
-                    hdr.copy_from_slice(&len.to_be_bytes());
-                }
-                stream.write_all(buf.get(..4 + n).unwrap_or_default())?;
+                out.write_all(&len.to_be_bytes())?;
+                out.write_all(buf.get(..n).unwrap_or_default())?;
             }
         }
     }
-    stream.write_all(&0u32.to_be_bytes())
+    out.write_all(&0u32.to_be_bytes())?;
+    out.flush()
 }
 
 /// One NUL-terminated clamd reply, without the terminator.
@@ -645,6 +808,15 @@ fn clamd_opinion(reply: &str) -> Value {
         return failed("unsupported", body);
     }
     failed("error", &format!("clamd: {body}"))
+}
+
+fn opinion_rank(opinion: &Value) -> u8 {
+    match opinion.get("class").and_then(Value::as_str) {
+        Some("hostile") => 3,
+        Some("suspicious") => 2,
+        Some("benign") => 1,
+        _ => 0,
+    }
 }
 
 fn is_suspicious_signature(signature: &str) -> bool {
@@ -802,16 +974,6 @@ mod tests {
             "rpm",
             "nupkg",
             "lnk",
-            "zip",
-            "rar",
-            "7z",
-            "tar",
-            "tar.gz",
-            "tar.bz2",
-            "tar.xz",
-            "gz",
-            "bz2",
-            "xz",
         ] {
             assert!(supported(covered), "expected {covered} to be covered");
         }
@@ -824,6 +986,12 @@ mod tests {
             "gem",
             "crate",
             "jar",
+            "zip",
+            "rar",
+            "7z",
+            "tar",
+            "tar.gz",
+            "gz",
             "javascript",
             "python",
             "shell",
@@ -935,16 +1103,21 @@ mod tests {
             bytes: b"console.log(1);",
             name: "index.js",
         };
-        let whl = Input::Bytes {
+        let tgz = Input::Bytes {
+            bytes: b"\x1f\x8b\x08\x00rest",
+            name: "pkg-1.0.tgz",
+        };
+        let zip = Input::Bytes {
             bytes: b"PK\x03\x04rest",
-            name: "pkg-1.0.whl",
+            name: "archive.zip",
         };
         assert!(should_prescan(pe, None));
         assert!(should_prescan(pe, Some("unknown")));
         assert!(should_prescan(js, Some("pe")));
         assert!(!should_prescan(pe, Some("npm")));
         assert!(!should_prescan(js, None));
-        assert!(!should_prescan(whl, None));
+        assert!(!should_prescan(tgz, None));
+        assert!(!should_prescan(zip, None));
     }
 
     #[test]
@@ -1091,5 +1264,52 @@ mod tests {
             .expect_err("analyze returned err");
         assert!(err.to_string().contains("stop after rendezvous"), "{err}");
         server.join().expect("server");
+    }
+
+    #[test]
+    fn archive_scans_only_the_matching_member_bytes() {
+        let pe_bytes = b"MZ\x90\x00embedded-pe-payload";
+        let mut tgz = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tgz, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            let mut js_hdr = tar::Header::new_gnu();
+            let js = b"console.log('hi');";
+            js_hdr.set_size(js.len() as u64);
+            js_hdr.set_cksum();
+            tar.append_data(&mut js_hdr, "package/index.js", &js[..])
+                .expect("append js");
+            let mut pe_hdr = tar::Header::new_gnu();
+            pe_hdr.set_size(pe_bytes.len() as u64);
+            pe_hdr.set_cksum();
+            tar.append_data(&mut pe_hdr, "package/bin/helper.exe", &pe_bytes[..])
+                .expect("append pe");
+            tar.into_inner().expect("finish tar").finish().expect("gz");
+        }
+        let (_dir, socket, served) = fake_clamd("stream: Win.Trojan.Test-1 FOUND", 2);
+        let clamd = ClamAv::start(Some(socket)).expect("start");
+        let opinion = clamd.scan_members(
+            Input::Bytes {
+                bytes: &tgz,
+                name: "pkg-1.0.tgz",
+            },
+            &["package/bin/helper.exe"],
+            None,
+        );
+        assert_eq!(
+            opinion,
+            Some(json!({
+                "class": "hostile",
+                "signature": "Win.Trojan.Test-1",
+                "member": "package/bin/helper.exe",
+                "engine": "1.5.4",
+                "db": "28044"
+            }))
+        );
+        assert_eq!(
+            served.join().expect("fake clamd"),
+            pe_bytes,
+            "only the matching member bytes are streamed to clamd, never the archive"
+        );
     }
 }

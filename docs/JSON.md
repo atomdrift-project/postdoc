@@ -78,11 +78,14 @@ with `SCANNERS=` naming some, install them.
 
 ClamAV runs only on file types where its signature database has meaningful
 coverage: native executables (`pe`, `ne`, `elf`, `macho`), Office/PDF/CHM
-documents (`ole_doc`, `ooxml`, `rtf`, `pdf`, `chm`), and binary-carrying
-installers and archives (`msi`, `cab`, `dmg`, `pkg_macos`, `iso`,
-`apk_android`, `deb`, `rpm`, `nupkg`, `lnk`, `zip`, `rar`, `7z`, `tar*`,
-`gz`, `bz2`, `xz`). Source code, scripts, configs, media, and source-package
-ecosystems are skipped without contacting clamd.
+documents (`ole_doc`, `ooxml`, `rtf`, `pdf`, `chm`), and binary installers and
+packages (`msi`, `cab`, `dmg`, `pkg_macos`, `iso`, `apk_android`, `deb`, `rpm`,
+`nupkg`, `lnk`). Direct covered files run in parallel with native analysis. For
+archives and source packages (`npm`, `whl`, `zip`, `tar.gz`, etc.), the archive
+itself is never sent to clamd: only matching embedded members (such as a PE or
+ELF inside an npm tarball) are extracted and streamed to clamd, recording
+`member` on hits. Pure source code, scripts, configs, media, and source-only
+packages are skipped without contacting clamd.
 
 GuardDog reads only the packages it knows: npm packages, Python wheels,
 sdists and eggs, Go modules and Ruby gems. For anything else it does not run

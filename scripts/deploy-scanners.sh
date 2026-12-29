@@ -486,10 +486,13 @@ ensure_clamav() {
             *)
                 if ! id -Gn "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"; then
                     log "Adding $user to $group, which owns $socket"
+                    # doas may preserve a caller PATH without /usr/sbin.
                     if [ "$platform" = FreeBSD ]; then
-                        $SUDO pw groupmod "$group" -m "$user" || die "could not add $user to $group for $socket"
+                        $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
+                            pw groupmod "$group" -m "$user" || die "could not add $user to $group for $socket"
                     else
-                        $SUDO usermod -a -G "$group" "$user" || die "could not add $user to $group for $socket"
+                        $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
+                            usermod -a -G "$group" "$user" || die "could not add $user to $group for $socket"
                     fi
                     # A running service keeps the groups it started with.
                     DEPLOY_CHANGED=1

@@ -253,6 +253,23 @@ impl Scanners {
         }
         let sha256 = result.sha256.clone();
         let file_type = result.file_type.clone();
+        // Deduplicate covered archive members by SHA-256 so repeated copies of
+        // the same binary inside an archive are only scanned once.
+        let covered_members: Vec<&str> = if clamav::supported(&file_type) {
+            Vec::new()
+        } else {
+            let mut seen_shas = std::collections::HashSet::new();
+            result
+                .embedded_files
+                .values()
+                .filter(|f| {
+                    clamav::supported(&f.file_type)
+                        && !f.path.contains('!')
+                        && (f.sha256.is_empty() || seen_shas.insert(f.sha256.as_str()))
+                })
+                .map(|f| f.path.as_str())
+                .collect()
+        };
         let Some(doc) = result.upload.as_mut() else {
             return;
         };
@@ -268,15 +285,20 @@ impl Scanners {
                 );
             }
         };
-        if let Some(clamd) = &self.clamav
-            && clamav::supported(&file_type)
-        {
-            let (object, elapsed) = clamav_outcome.unwrap_or_else(|| {
+        if let Some(clamd) = &self.clamav {
+            if clamav::supported(&file_type) {
+                let (object, elapsed) = clamav_outcome.unwrap_or_else(|| {
+                    let started = Instant::now();
+                    let object = clamd.scan_raw(input, cancel);
+                    (object, started.elapsed())
+                });
+                record(Scanner::Clamav, object, elapsed);
+            } else if !covered_members.is_empty() {
                 let started = Instant::now();
-                let object = clamd.scan_raw(input, cancel);
-                (object, started.elapsed())
-            });
-            record(Scanner::Clamav, object, elapsed);
+                if let Some(object) = clamd.scan_members(input, &covered_members, cancel) {
+                    record(Scanner::Clamav, object, started.elapsed());
+                }
+            }
         }
         if let Some(mal) = &self.malcontent {
             let started = Instant::now();
