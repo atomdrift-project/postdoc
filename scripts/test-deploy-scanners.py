@@ -120,6 +120,8 @@ elif command == "freshclam":
     db_dir = root / "prefix" / "var" / "lib" / "clamav" if os.environ.get("TEST_PLATFORM") == "Darwin" else root / "db"
     db_dir.mkdir(parents=True, exist_ok=True)
     (db_dir / "daily.cvd").write_text("db")
+    if os.environ.get("FRESHCLAM_NO_MAIN") != "1":
+        (db_dir / "main.cvd").write_text("db")
     if os.environ.get("FRESHCLAM_NO_UPDATE") != "1":
         (root / "db" / "updated").write_text("1")
 elif command == "launchctl":
@@ -147,16 +149,22 @@ elif command == "systemctl" and args[0] == "cat":
 elif command == "systemctl" and args[0] == "restart":
     if "freshclam" in args[1]:
         (root / "db" / "daily.cvd").write_text("db")
+        if os.environ.get("FRESHCLAM_NO_MAIN") != "1":
+            (root / "db" / "main.cvd").write_text("db")
     else:
         listen(pathlib.Path(os.environ["CLAMD_SOCKET"]))
 elif command == "systemctl" and args[:2] == ["enable", "--now"]:
     if "freshclam" in args[2]:
         (root / "db" / "daily.cvd").write_text("db")
+        if os.environ.get("FRESHCLAM_NO_MAIN") != "1":
+            (root / "db" / "main.cvd").write_text("db")
     else:
         listen(pathlib.Path(os.environ["CLAMD_SOCKET"]))
 elif command == "service":
     if args[0] == "clamav-freshclam" and args[1] in ("start", "restart"):
         (root / "db" / "daily.cvd").write_text("db")
+        if os.environ.get("FRESHCLAM_NO_MAIN") != "1":
+            (root / "db" / "main.cvd").write_text("db")
     elif args[0] == "clamav-clamd" and args[1] in ("start", "restart"):
         listen(pathlib.Path(os.environ["CLAMD_SOCKET"]))
     elif args[1] == "status":
@@ -188,7 +196,7 @@ class ScannerInstallTests(unittest.TestCase):
     def exercise(self, platform="Linux", scanners="clamav,malcontent,guarddog", manager="apt-get",
                  units=(), tools=(), user="postdoc", clamd_conf=None, freshclam_conf=None,
                  python="3.12", silent=False, db_age_hours=1, freshclam_fail=False,
-                 freshclam_no_update=False):
+                 freshclam_no_update=False, freshclam_no_main=False):
         with tempfile.TemporaryDirectory(prefix="postdoc-scanners-test-") as tmp:
             root = Path(tmp)
             for directory in ("commands", "tools", "etc", "db", "prefix", "scripts"):
@@ -238,6 +246,7 @@ class ScannerInstallTests(unittest.TestCase):
                 "CLAMD_DB_AGE_HOURS": str(db_age_hours),
                 "FRESHCLAM_FAIL": "1" if freshclam_fail else "",
                 "FRESHCLAM_NO_UPDATE": "1" if freshclam_no_update else "",
+                "FRESHCLAM_NO_MAIN": "1" if freshclam_no_main else "",
                 "FRESHCLAM_PLIST": str(plist),
                 "FRESHCLAM_LOG": str(root / "freshclam.log"),
                 "HOME": str(root),
@@ -417,6 +426,18 @@ echo "changed=${DEPLOY_CHANGED:-0}"
         self.assertIn("ClamAV ready", result.stdout)
         launchctl = [args for command, args in calls if command == "launchctl"]
         self.assertTrue(any(args[:1] == ["bootstrap"] for args in launchctl), launchctl)
+
+    def test_clamd_waits_for_both_daily_and_main_databases(self):
+        # freshclam downloads daily before main; Debian's clamav-daemon.service
+        # has ConditionPathExistsGlob for both, so starting clamd with only
+        # daily.cvd silently skips the unit.
+        result, calls, _, _, _ = self.exercise(
+            scanners="clamav", units=("clamav-freshclam.service", "clamav-daemon.service"),
+            freshclam_no_main=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no ClamAV signature databases", result.stderr)
+        systemctl = [args for command, args in calls if command == "systemctl" and args[0] != "cat"]
+        self.assertFalse(any("clamav-daemon.service" in args for args in systemctl), systemctl)
 
     def test_a_socket_clamd_does_not_answer_on_fails_the_deploy(self):
         # As when systemd holds the socket while clamd is still loading.

@@ -167,6 +167,10 @@ def main():
         for name, value in (("HOME", home), ("PATH", service_path), ("SCAN_LLM", os.environ.get("LLM", "")),
                             ("SCAN_LLM_MODEL", os.environ.get("LLM_MODEL", "")),
                             ("CLEAVE_TRAITS_DIR", os.environ.get("TRAITS_DIR", "")), ("POSTDOC_IDLE_MEMORY_MAX", idle),
+                            # Keep spooled inputs on local disk instead of a
+                            # RAM-backed /tmp tmpfs (which can be smaller than
+                            # the 8 GiB spool headroom on <=16 GiB hosts).
+                            ("SCAN_SPOOL_ROOT", home + "/spool"),
                             # Panics keep their backtrace; ordinary errors stop
                             # capturing one each (anyhow/std capture when only
                             # RUST_BACKTRACE is set), a cost seen on hot paths.

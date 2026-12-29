@@ -218,11 +218,21 @@ sys.exit(0 if reply.startswith(b"RELOADING") else 1)
 ' "$1" 2>/dev/null
 }
 
+# Require both daily and main databases in the same directory: freshclam
+# downloads daily first, and Debian's clamav-daemon.service has
+# ConditionPathExistsGlob for both main.{c[vl]d,inc} and daily.{c[vl]d,inc},
+# silently skipping start if main has not finished downloading yet.
 clamav_has_databases() {
     for dir in $CLAMAV_DB_DIRS; do
-        for db in "$dir"/daily.cvd "$dir"/daily.cld; do
-            $SUDO test -e "$db" && return 0
+        has_daily=0
+        for db in "$dir"/daily.cvd "$dir"/daily.cld "$dir"/daily.inc; do
+            if $SUDO test -e "$db"; then has_daily=1; break; fi
         done
+        has_main=0
+        for db in "$dir"/main.cvd "$dir"/main.cld "$dir"/main.inc; do
+            if $SUDO test -e "$db"; then has_main=1; break; fi
+        done
+        [ "$has_daily" -eq 1 ] && [ "$has_main" -eq 1 ] && return 0
     done
     return 1
 }

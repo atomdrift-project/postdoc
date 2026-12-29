@@ -21,6 +21,12 @@ use super::{
 
 const BASELINE_MAX_AGE: u64 = 48 * 60 * 60;
 
+// Drift is best-effort and runs after the primary scan has already finished,
+// while still holding the job's blocking thread, DiffInput, ScanResult, and
+// staged baseline. Bound how long it waits for a congested cleave gate or
+// memory admission instead of parking hundreds of threads behind slow whales.
+const ADMISSION_WAIT: Duration = Duration::from_secs(30);
+
 // Scan prefixes the worker name with "scan+" in the upload sidecar.
 // Preserve that convention so Hopper also recognizes a fetched dependency.
 const BASELINE_PREFIX: &str = "drift-baseline+";
@@ -323,6 +329,31 @@ fn compare(
         "current analysis digest changed"
     );
 
+    let old_path = baseline.artifact.file.as_ref();
+    let baseline_size = baseline.artifact.reservation.size;
+    let size = result.size_bytes.saturating_add(baseline_size);
+    let on_disk_bytes = i64::try_from(size).unwrap_or(i64::MAX);
+    mark("drift:admission");
+    let (permit, admission) = runtime.block_on(async {
+        tokio::select! {
+            result = async {
+                // Only the baseline is analyzed here; routing on its own size
+                // keeps <=1 MiB baselines in the small lane instead of bumping
+                // 512 KiB-1 MiB pairs into the congested whale gate.
+                let permit = shared.cleave_gate.admit(baseline_size).await?;
+                let admission = shared.admission.admit(
+                    Arc::from(result.sha256.as_str()),
+                    Arc::from(analysis.label),
+                    Arc::from(result.file_type.as_str()),
+                    on_disk_bytes,
+                    None,
+                ).await;
+                Ok::<_, anyhow::Error>((permit, admission))
+            } => result,
+            () = tokio::time::sleep(ADMISSION_WAIT) => anyhow::bail!("drift admission timed out"),
+            () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
+        }
+    })?;
     let new = match input {
         Input::Path(_) => None,
         Input::Bytes { bytes, name } => Some(Staged::write(
@@ -340,28 +371,6 @@ fn compare(
             .file
             .as_ref(),
     };
-    let old_path = baseline.artifact.file.as_ref();
-    let size = result
-        .size_bytes
-        .saturating_add(baseline.artifact.reservation.size);
-    let on_disk_bytes = i64::try_from(size).unwrap_or(i64::MAX);
-    mark("drift:admission");
-    let (permit, admission) = runtime.block_on(async {
-        tokio::select! {
-            result = async {
-                let permit = shared.cleave_gate.admit(size).await?;
-                let admission = shared.admission.admit(
-                    Arc::from(result.sha256.as_str()),
-                    Arc::from(analysis.label),
-                    Arc::from(result.file_type.as_str()),
-                    on_disk_bytes,
-                    None,
-                ).await;
-                Ok::<_, anyhow::Error>((permit, admission))
-            } => result,
-            () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
-        }
-    })?;
     let started = std::time::Instant::now();
     let baseline_analysis = || Analysis {
         cancellation: Some(cancel),

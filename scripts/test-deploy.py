@@ -500,7 +500,9 @@ class DeployTests(unittest.TestCase):
                     self.assertNotIn("LLM", saved, "a default is not pinned on the host")
                     if platform == "Linux":
                         unit = host.units / ("postdoc.service" if mode == "serve" else "postdoc-worker.service")
-                        self.assertIn("SCAN_LLM=" + chain, unit.read_text())
+                        unit_text = unit.read_text()
+                        self.assertIn("SCAN_LLM=" + chain, unit_text)
+                        self.assertIn(f"SCAN_SPOOL_ROOT={host.home}/spool", unit_text)
                     elif platform == "Darwin":
                         self.assertIn("SCAN_LLM=" + chain, host.environment(mode))
                     else:
