@@ -117,6 +117,17 @@ clamav_set() {
     printf '%s %s\n' "$2" "$3" | $SUDO tee -a "$1" >/dev/null
 }
 
+# If `$2` is explicitly configured in `$1` with a non-truthy value, set it to
+# `true`. Leaving absent directives untouched avoids adding options that older
+# clamd releases reject as unknown. Succeeds only when that changed the file.
+clamav_enable_if_present() {
+    current=$(sed -n "s/^[[:space:]]*$2[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p" "$1" | tail -n 1)
+    case "$current" in
+        ""|true|TRUE|True|yes|YES|Yes) return 1 ;;
+    esac
+    clamav_set "$1" "$2" true
+}
+
 # Configure freshclam for automatic updates that notify clamd. Succeeds
 # (returns 0) only when that changed the file.
 clamav_configure_freshclam() {
@@ -384,10 +395,26 @@ ensure_clamav() {
     # Raised on every deploy, and clamd restarted when that changed them: a
     # running clamd keeps the limits it started with.
     restart_clamd=""
+    limits_changed=""
     for limit in $CLAMD_LIMITS; do
-        if clamav_set "$clamd_conf" "$limit" "$CLAMD_MAX"; then restart_clamd=--restart; fi
+        if clamav_set "$clamd_conf" "$limit" "$CLAMD_MAX"; then
+            limits_changed=1
+            restart_clamd=--restart
+        fi
     done
-    [ -z "$restart_clamd" ] || log "clamd limits set to $CLAMD_MAX in $clamd_conf"
+    [ -z "$limits_changed" ] || log "clamd limits set to $CLAMD_MAX in $clamd_conf"
+    # ClamAV 1.5+ added EnableVersionCommand / EnableReloadCommand and Debian's
+    # package writes them as false; postdoc queries VERSION and freshclam /
+    # deploys send RELOAD. Only rewrite directives already present so older
+    # clamd releases (which reject unknown options) keep starting.
+    commands_changed=""
+    for cmd_opt in EnableVersionCommand EnableReloadCommand; do
+        if clamav_enable_if_present "$clamd_conf" "$cmd_opt"; then
+            commands_changed=1
+            restart_clamd=--restart
+        fi
+    done
+    [ -z "$commands_changed" ] || log "clamd VERSION/RELOAD commands enabled in $clamd_conf"
     freshclam_conf=""
     restart_freshclam=""
     for conf in $FRESHCLAM_CONFS; do

@@ -214,7 +214,7 @@ function Find-ClamAvExe([string]$Name) {
     return $null
 }
 
-function Update-ClamAvConf([string]$Path, [hashtable]$Defaults, [hashtable]$Force) {
+function Update-ClamAvConf([string]$Path, [hashtable]$Defaults, [hashtable]$Force, [string[]]$EnableIfPresent = @()) {
     $original = [IO.File]::ReadAllText($Path)
     $lines = @($original -split "\r?\n")
     $out = [System.Collections.Generic.List[string]]::new()
@@ -227,7 +227,18 @@ function Update-ClamAvConf([string]$Path, [hashtable]$Defaults, [hashtable]$Forc
         foreach ($key in $Force.Keys) {
             if ($line -match "^\s*$([regex]::Escape($key))\s") { $skip = $true; break }
         }
-        if (-not $skip) { $out.Add($line) }
+        if ($skip) { continue }
+        $rewritten = $false
+        foreach ($key in $EnableIfPresent) {
+            if ($line -match "^\s*$([regex]::Escape($key))\s+(\S+)") {
+                if ($Matches[1] -notmatch '^(?i:true|yes)$') {
+                    $out.Add("$key true")
+                    $rewritten = $true
+                }
+                break
+            }
+        }
+        if (-not $rewritten) { $out.Add($line) }
     }
     foreach ($key in $Defaults.Keys) {
         $hasKey = $out | Where-Object { $_ -match "^\s*$([regex]::Escape($key))\s" } | Select-Object -First 1
@@ -317,7 +328,7 @@ function Ensure-ClamAv {
         StreamMaxLength = $clamdMax
         MaxFileSize     = $clamdMax
         MaxScanSize     = $clamdMax
-    }
+    } @('EnableVersionCommand', 'EnableReloadCommand')
     $notifyTarget = if ($clamdConf -match '\s') { "`"$clamdConf`"" } else { $clamdConf }
     $restartFreshclam = Update-ClamAvConf $freshclamConf @{
         DatabaseMirror = 'database.clamav.net'

@@ -325,7 +325,7 @@ echo "changed=${DEPLOY_CHANGED:-0}"
     def test_limits_already_raised_leave_a_running_clamd_alone(self):
         raised = "LocalSocket {socket}\nStreamMaxLength 1024M\nMaxFileSize 1024M\nMaxScanSize 1024M\n"
         fc = "DatabaseMirror database.clamav.net\nChecks 24\nNotifyClamd {clamd_conf}\n"
-        result, calls, _, _, _ = self.exercise(
+        result, calls, conf, _, _ = self.exercise(
             scanners="clamav", units=("clamav-freshclam.service", "clamav-daemon.service"),
             tools=("clamd", "freshclam"), clamd_conf=raised, freshclam_conf=fc)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -334,6 +334,44 @@ echo "changed=${DEPLOY_CHANGED:-0}"
         self.assertNotIn(["restart", "clamav-freshclam.service"], systemctl)
         self.assertIn(["enable", "--now", "clamav-freshclam.service"], systemctl)
         self.assertIn(["enable", "--now", "clamav-daemon.service"], systemctl)
+        self.assertNotIn("EnableVersionCommand", conf, "older clamd rejects unknown directives")
+        self.assertNotIn("EnableReloadCommand", conf, "older clamd rejects unknown directives")
+
+    def test_disabled_clamd_version_and_reload_commands_are_enabled(self):
+        debian15 = (
+            "LocalSocket {socket}\n"
+            "StreamMaxLength 1024M\nMaxFileSize 1024M\nMaxScanSize 1024M\n"
+            "EnableShutdownCommand false\n"
+            "EnableReloadCommand false\n"
+            "EnableStatsCommand false\n"
+            "EnableVersionCommand false\n"
+        )
+        fc = "DatabaseMirror database.clamav.net\nChecks 24\nNotifyClamd {clamd_conf}\n"
+        result, calls, conf, _, _ = self.exercise(
+            scanners="clamav", units=("clamav-freshclam.service", "clamav-daemon.service"),
+            tools=("clamd", "freshclam"), clamd_conf=debian15, freshclam_conf=fc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("EnableVersionCommand true", conf)
+        self.assertIn("EnableReloadCommand true", conf)
+        self.assertIn("EnableShutdownCommand false", conf)
+        self.assertIn("EnableStatsCommand false", conf)
+        systemctl = [args for command, args in calls if command == "systemctl" and args[0] != "cat"]
+        self.assertIn(["restart", "clamav-daemon.service"], systemctl)
+
+    def test_enabled_clamd_version_and_reload_commands_leave_clamd_alone(self):
+        debian15 = (
+            "LocalSocket {socket}\n"
+            "StreamMaxLength 1024M\nMaxFileSize 1024M\nMaxScanSize 1024M\n"
+            "EnableReloadCommand yes\n"
+            "EnableVersionCommand true\n"
+        )
+        fc = "DatabaseMirror database.clamav.net\nChecks 24\nNotifyClamd {clamd_conf}\n"
+        result, calls, _, _, _ = self.exercise(
+            scanners="clamav", units=("clamav-freshclam.service", "clamav-daemon.service"),
+            tools=("clamd", "freshclam"), clamd_conf=debian15, freshclam_conf=fc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        systemctl = [args for command, args in calls if command == "systemctl" and args[0] != "cat"]
+        self.assertNotIn(["restart", "clamav-daemon.service"], systemctl)
 
     def test_stale_clamav_rules_trigger_freshclam_and_reload(self):
         result, calls, _, _, _ = self.exercise(
