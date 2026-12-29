@@ -434,6 +434,30 @@ echo "changed=${DEPLOY_CHANGED:-0}"
         self.assertEqual(added[0][-1], "postdoc")
         self.assertIn("changed=1", result.stdout, "a running service keeps the groups it started with")
 
+    def test_clamav_config_reads_and_socket_probes_use_sudo(self):
+        # On RHEL-family hosts /etc/freshclam.conf is 0600 and /run/clamd.scan
+        # is 0710 clamscan:virusgroup, so unprivileged grep/sed/stat/[ -S ] fail.
+        raised = "LocalSocket {socket}\nStreamMaxLength 1024M\nMaxFileSize 1024M\nMaxScanSize 1024M\n"
+        fc = "DatabaseMirror database.clamav.net\nChecks 24\nNotifyClamd {clamd_conf}\n"
+        result, calls, _, _, _ = self.exercise(
+            scanners="clamav", units=("clamav-freshclam.service", "clamav-daemon.service"),
+            tools=("clamd", "freshclam"), clamd_conf=raised, freshclam_conf=fc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # grep, sed, and stat are not mocked, so they appear in `calls` only
+        # when invoked through $SUDO.
+        sudo_greps = [args for command, args in calls if command == "grep"]
+        sudo_seds = [args for command, args in calls if command == "sed" and "-n" in args]
+        sudo_stats = [args for command, args in calls if command == "stat"]
+        self.assertTrue(any(a.endswith("freshclam.conf") for args in sudo_greps for a in args), sudo_greps)
+        self.assertTrue(any(a.endswith("freshclam.conf") for args in sudo_seds for a in args), sudo_seds)
+        self.assertTrue(any(a.endswith("clamd.conf") for args in sudo_seds for a in args), sudo_seds)
+        self.assertTrue(any(a.endswith("clamd.ctl") for args in sudo_stats for a in args), sudo_stats)
+        self.assertTrue(any(a.endswith("/run") for args in sudo_stats for a in args), sudo_stats)
+        code_lines = [line for line in (SCRIPTS / "deploy-scanners.sh").read_text().splitlines()
+                      if not line.lstrip().startswith("#")]
+        self.assertFalse(any('[ -S "$1" ]' in line for line in code_lines),
+                         "unprivileged [ -S ] fails inside 0710 /run/clamd.scan")
+
     def test_clamd_that_never_opens_its_socket_fails_the_deploy(self):
         result, _, _, _, _ = self.exercise(scanners="clamav", units=("clamav-freshclam.service",))
         self.assertNotEqual(result.returncode, 0)

@@ -103,7 +103,7 @@ clamav_configure() {
         -e 's/^[[:space:]]*Example$/#Example/' \
         -e 's/^[[:space:]]*Example[[:space:]]/#Example /' \
         "$conf" && $SUDO rm -f "$conf.postdoc-bak"
-    if [ -n "${2:-}" ] && ! grep -q "^[[:space:]]*$2[[:space:]]" "$conf"; then
+    if [ -n "${2:-}" ] && ! $SUDO grep -q "^[[:space:]]*$2[[:space:]]" "$conf"; then
         printf '%s %s\n' "$2" "$3" | $SUDO tee -a "$conf" >/dev/null
     fi
 }
@@ -111,7 +111,7 @@ clamav_configure() {
 # Give a configuration `$2 $3`, replacing whatever value it had. Succeeds
 # only when that changed the file.
 clamav_set() {
-    current=$(sed -n "s/^[[:space:]]*$2[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p" "$1" | tail -n 1)
+    current=$($SUDO sed -n "s/^[[:space:]]*$2[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p" "$1" | tail -n 1)
     [ "$current" != "$3" ] || return 1
     $SUDO sed -i.postdoc-bak -e "/^[[:space:]]*$2[[:space:]]/d" "$1" && $SUDO rm -f "$1.postdoc-bak"
     printf '%s %s\n' "$2" "$3" | $SUDO tee -a "$1" >/dev/null
@@ -121,7 +121,7 @@ clamav_set() {
 # `true`. Leaving absent directives untouched avoids adding options that older
 # clamd releases reject as unknown. Succeeds only when that changed the file.
 clamav_enable_if_present() {
-    current=$(sed -n "s/^[[:space:]]*$2[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p" "$1" | tail -n 1)
+    current=$($SUDO sed -n "s/^[[:space:]]*$2[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p" "$1" | tail -n 1)
     case "$current" in
         ""|true|TRUE|True|yes|YES|Yes) return 1 ;;
     esac
@@ -146,14 +146,15 @@ clamav_configure_freshclam() {
 
 # The socket a clamd configuration names.
 clamav_socket_of() {
-    sed -n 's/^[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$1" | head -n 1
+    $SUDO sed -n 's/^[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$1" | head -n 1
 }
 
 # Whether clamd answers PING on socket $1. The socket existing is not
 # enough: systemd can hold it open while a restarted clamd is still loading
-# its databases, which takes minutes.
+# its databases, which takes minutes. Do not pre-check with unprivileged
+# `[ -S "$1" ]`: on RHEL-family hosts /run/clamd.scan is 0710 clamscan:virusgroup,
+# which the deploying user cannot traverse.
 clamd_answers() {
-    [ -S "$1" ] || return 1
     $SUDO python3 -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX)
@@ -168,7 +169,6 @@ sys.exit(s.recv(8) != b"PONG\0")
 # CLAMAV_MAX_DB_AGE_HOURS. Prints the version and age; exits 0 when fresh,
 # 1 when stale, 2 when unreachable or unparseable.
 clamd_db_status() {
-    [ -S "$1" ] || return 2
     $SUDO python3 -c '
 import socket, sys, time
 sock, max_hours = sys.argv[1], float(sys.argv[2])
@@ -207,7 +207,6 @@ sys.exit(0 if age_hours <= max_hours else 1)
 
 # Ask clamd to reload its signature databases from disk.
 clamd_reload() {
-    [ -S "$1" ] || return 1
     $SUDO python3 -c '
 import socket, sys
 s = socket.socket(socket.AF_UNIX)
@@ -222,7 +221,7 @@ sys.exit(0 if reply.startswith(b"RELOADING") else 1)
 clamav_has_databases() {
     for dir in $CLAMAV_DB_DIRS; do
         for db in "$dir"/daily.cvd "$dir"/daily.cld; do
-            [ -e "$db" ] && return 0
+            $SUDO test -e "$db" && return 0
         done
     done
     return 1
@@ -379,13 +378,13 @@ ensure_clamav() {
     # A package that ships only samples (FreeBSD, Homebrew) gets configured
     # copies; one that ships a disabled configuration gets it enabled.
     for conf in $CLAMD_CONFS $FRESHCLAM_CONFS; do
-        if [ ! -e "$conf" ] && [ -e "$conf.sample" ]; then
+        if ! $SUDO test -e "$conf" && $SUDO test -e "$conf.sample"; then
             $SUDO cp "$conf.sample" "$conf"
         fi
     done
     clamd_conf=""
     for conf in $CLAMD_CONFS; do
-        if [ -e "$conf" ]; then clamd_conf=$conf; break; fi
+        if $SUDO test -e "$conf"; then clamd_conf=$conf; break; fi
     done
     [ -n "$clamd_conf" ] || die "ClamAV is installed but no clamd configuration was found in: $CLAMD_CONFS"
     clamav_configure "$clamd_conf" LocalSocket "$default_socket"
@@ -418,7 +417,7 @@ ensure_clamav() {
     freshclam_conf=""
     restart_freshclam=""
     for conf in $FRESHCLAM_CONFS; do
-        if [ -e "$conf" ]; then
+        if $SUDO test -e "$conf"; then
             freshclam_conf=$conf
             if clamav_configure_freshclam "$conf" "$clamd_conf"; then
                 restart_freshclam=--restart
@@ -505,27 +504,33 @@ ensure_clamav() {
     fi
 
     # The service reaches clamd through its socket, which a package may keep
-    # to its own group.
+    # to its own group (and on RHEL-family hosts /run/clamd.scan is 0710
+    # clamscan:virusgroup while the socket itself is owned by clamscan:clamscan).
     if [ -n "$user" ]; then
-        group=$(stat -c %G "$socket" 2>/dev/null || stat -f %Sg "$socket")
-        case "$group" in
-            root|wheel|"") ;;
-            *)
-                if ! id -Gn "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"; then
-                    log "Adding $user to $group, which owns $socket"
-                    # doas may preserve a caller PATH without /usr/sbin.
-                    if [ "$platform" = FreeBSD ]; then
-                        $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
-                            pw groupmod "$group" -m "$user" || die "could not add $user to $group for $socket"
-                    else
-                        $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
-                            usermod -a -G "$group" "$user" || die "could not add $user to $group for $socket"
-                    fi
-                    # A running service keeps the groups it started with.
-                    DEPLOY_CHANGED=1
+        seen_groups=""
+        for path in "$socket" "$(dirname "$socket")"; do
+            group=$($SUDO stat -c %G "$path" 2>/dev/null || $SUDO stat -f %Sg "$path" 2>/dev/null || true)
+            case "$group" in
+                root|wheel|"") continue ;;
+            esac
+            case " $seen_groups " in
+                *" $group "*) continue ;;
+            esac
+            seen_groups="$seen_groups $group"
+            if ! id -Gn "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"; then
+                log "Adding $user to $group, which owns $path"
+                # doas may preserve a caller PATH without /usr/sbin.
+                if [ "$platform" = FreeBSD ]; then
+                    $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
+                        pw groupmod "$group" -m "$user" || die "could not add $user to $group for $path"
+                else
+                    $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
+                        usermod -a -G "$group" "$user" || die "could not add $user to $group for $path"
                 fi
-                ;;
-        esac
+                # A running service keeps the groups it started with.
+                DEPLOY_CHANGED=1
+            fi
+        done
     fi
     log "ClamAV ready: clamd on $socket ($db_info)"
 }
