@@ -71,7 +71,7 @@ omitted setting keeps the binary's default.
 | `LLM_MODEL` | | The model to ask for. Unset, postdoc takes what the endpoint serves. |
 | `FEED` | `zero-day` | The rule feed: `zero-day` or `oss`. See [Rules](#rules). |
 | `TRAITS_DIR` | | A rules tree on disk, in place of a feed. |
-| `SCANNERS` | `none` | Third-party scanners to install and run. |
+| `SCANNERS` | `clamav` | Third-party scanners to install and run. |
 | `BIND` | `127.0.0.1:49999` | Server listen address. |
 | `ALLOW_CIDR` | | Networks beyond loopback that may reach the server. |
 | `WORKERS` | auto | Hardware-sized slots for [worker throughput](WORKERS.md) or [server latency](SERVER_API.md). |
@@ -213,30 +213,37 @@ tools they found.
 
 ## Third-party scanners
 
-postdoc can run ClamAV, malcontent and GuardDog on every artifact. None
-runs by default.
+postdoc can run ClamAV, malcontent and GuardDog on every artifact. **ClamAV is
+required on deploys** (`SCANNERS=clamav` by default); malcontent and GuardDog
+are opt-in.
 
 `SCANNERS=clamav,guarddog` picks which. The deploy installs and starts
-them, passes the list to the service as `--scanners`, and saves it for
-later rollouts. `make scanners` installs all three without deploying. A
-scanner that already answers is left alone. Windows deploys install none.
+them, passes the list to the service as `--scanners`, and saves explicit
+overrides for later rollouts. `make scanners` installs all three without
+deploying. A scanner that already answers with current state is left alone.
+Windows deploys install and manage ClamAV (over TCP loopback `127.0.0.1:3310`);
+malcontent and GuardDog are Unix-only.
 
-A deploy fails if a scanner it was asked for cannot be installed or does
-not answer. The service checks each again every time it starts, and
-refuses to start without one it was asked for. A unit or drop-in that
-omits `--scanners` runs none.
+A deploy fails if a scanner it was asked for cannot be installed, does not
+answer, or (for ClamAV) cannot bring its loaded signature database within
+48 hours. The service checks each again every time it starts, and refuses to
+start without one it was asked for. A unit or drop-in that omits `--scanners`
+runs none.
 
-| Scanner | Linux | FreeBSD | macOS |
-| --- | --- | --- | --- |
-| ClamAV | the distro's clamd and freshclam packages (apt, dnf/yum, zypper, pacman; EPEL on RHEL), configured with a local socket, started with systemd | `clamav` from pkg, enabled in rc.conf | Homebrew's `clamav`, clamd started with `sudo brew services` |
-| malcontent | built from source against yara-x (`scripts/build-malcontent.sh`; Go, Rust and cargo-c, ~12 minutes the first time) into `/usr/local/bin/mal` | the same | Homebrew's `malcontent` |
-| GuardDog | a virtualenv in `/usr/local/lib/postdoc-guarddog` on Python 3.10–3.13 (`python3.13` is installed when no Python fits), linked into `/usr/local/bin` | the same, built against `yara` and `libgit2` from pkg and a stub for its sandbox library, which has no FreeBSD build (`scripts/nono-stub-wheel.py`); postdoc passes `--no-sandbox` there | the same, under Homebrew's prefix |
+| Scanner | Linux | FreeBSD | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| ClamAV | the distro's clamd and freshclam packages (apt, dnf/yum, zypper, pacman; EPEL on RHEL), configured with a local socket and auto-updating freshclam, started with systemd | `clamav` from pkg, clamd and freshclam enabled in rc.conf | Homebrew's `clamav`, clamd started with `sudo brew services`, and a `dev.atomdrift.freshclam` LaunchDaemon for 4-hourly signature updates | `Cisco.ClamAV` via winget (or choco), configured on `127.0.0.1:3310` with NSSM-managed `clamav-clamd` and `clamav-freshclam` services |
+| malcontent | built from source against yara-x (`scripts/build-malcontent.sh`; Go, Rust and cargo-c, ~12 minutes the first time) into `/usr/local/bin/mal` | the same | Homebrew's `malcontent` | — |
+| GuardDog | a virtualenv in `/usr/local/lib/postdoc-guarddog` on Python 3.10–3.13 (`python3.13` is installed when no Python fits), linked into `/usr/local/bin` | the same, built against `yara` and `libgit2` from pkg and a stub for its sandbox library, which has no FreeBSD build (`scripts/nono-stub-wheel.py`); postdoc passes `--no-sandbox` there | the same, under Homebrew's prefix | — |
 
-**ClamAV is configured, not just installed.**
+**ClamAV is configured, auto-updating, and verified fresh.**
 
-- A disabled sample configuration is enabled, and a `LocalSocket` (mode
-  666) is set where none is. The service user joins the socket's group
-  when the package keeps the socket to one.
+- Both `clamd` and `freshclam` are installed if either is missing.
+- Disabled sample configurations are enabled, a `LocalSocket` (mode 666) is
+  set where none is, and `freshclam.conf` is configured with `DatabaseMirror`,
+  `Checks 24`, and `NotifyClamd` pointing at `clamd.conf` so updates reload
+  `clamd` automatically. The service user joins the socket's group when the
+  package keeps the socket to one.
 - The signature databases are fetched before clamd starts. clamd will not
   start without them, and loading them can take minutes.
 - `StreamMaxLength`, `MaxFileSize` and `MaxScanSize` are raised to 1024M
@@ -245,8 +252,13 @@ omits `--scanners` runs none.
   uploads up to 8 GiB. clamd is restarted when this changes them.
 - The deploy waits until clamd answers `PING`, not merely until its socket
   exists: systemd may hold the socket while clamd loads its databases.
-- Homebrew schedules no signature updates on macOS. Run `freshclam` from
-  time to time.
+- The deploy queries clamd's `VERSION` to verify the loaded signature
+  database is within 48 hours (`CLAMAV_MAX_DB_AGE_HOURS`). If it is older,
+  the deploy runs `freshclam` and reloads `clamd`; if the database is still
+  older than 48 hours, the deploy fails.
+- On macOS, where Homebrew ships no freshclam service, the deploy installs
+  and loads `/Library/LaunchDaemons/dev.atomdrift.freshclam.plist` to run
+  `freshclam` every 4 hours.
 
 **GuardDog stops at Python 3.13.** The `pygit2` it pins has no wheels for
 3.14 or later, and building it there from source fails. The installer takes

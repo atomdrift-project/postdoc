@@ -8,6 +8,18 @@ The classifier and thresholds are identical to the server's. See
 [SERVER_API.md](SERVER_API.md) for the server, and [JSON.md](JSON.md) for
 the result every worker posts.
 
+For release comparisons, the worker looks up the target's immediate
+predecessor. When Hopper has never seen those bytes, the worker uploads them
+with collector `scan+drift-baseline+<worker>` and leaves the first verdict to
+Hopper's regular scan queue. That scan can get a standalone LLM opinion.
+The marker prevents another predecessor lookup, so only the target gets
+Drift opinions for the pair.
+
+When refreshing a predecessor without a comparison, the worker omits both
+Drift judgments. Hopper keeps the original heuristic and LLM opinions with
+their comparison ruleset. A forced rescan treats that file as the target
+and can replace the pair without scheduling another predecessor scan.
+
 ## Running a worker
 
     postdoc worker --url http://hopper-host:8081

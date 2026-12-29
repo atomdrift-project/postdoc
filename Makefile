@@ -221,10 +221,9 @@ install-precommit:
 
 deploy-worker deploy-server: export POSTDOC_DEPLOY_BUILD := 1
 
-# Third-party scanners (ClamAV, malcontent, GuardDog) are off by default, for
-# deploys and for postdoc itself; enable with SCANNERS=clamav,malcontent,guarddog
-# (or any subset).
-SCANNERS ?= none
+# ClamAV is required on deploys; malcontent and GuardDog are opt-in
+# (SCANNERS=clamav,malcontent,guarddog or any subset).
+SCANNERS ?= clamav
 _deploy: export SCANNERS := $(SCANNERS)
 
 test-deploy:

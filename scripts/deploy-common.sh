@@ -2,6 +2,9 @@
 # Sourced by the Unix installers after MODE, URL, STATE_HOME and SUDO are set.
 
 DEPLOY_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# ClamAV is required on Unix deploys unless explicitly overridden.
+SCANNERS=${SCANNERS:-clamav}
+export SCANNERS
 . "$DEPLOY_DIR/deploy-deps.sh"
 . "$DEPLOY_DIR/deploy-scanners.sh"
 DEPLOY_CHANGED=0

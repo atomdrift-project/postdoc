@@ -36,7 +36,9 @@ param(
     # CLEAVE_TRAITS_DIR: a local rules tree, in place of a feed.
     [string]$TraitsDir = $env:TRAITS_DIR,
     # A server's `--hopper-replica`: replicas reads fall back to.
-    [string]$Replica = $env:HOPPER_REPLICA
+    [string]$Replica = $env:HOPPER_REPLICA,
+    # Third-party scanners to run. ClamAV is required by default.
+    [string]$Scanners = $(if ($env:SCANNERS) { $env:SCANNERS } else { 'clamav' })
 )
 
 $ErrorActionPreference = 'Stop'
@@ -135,6 +137,244 @@ if ($TraitsDir) {
     }
 } elseif ($Feed -ne 'oss') {
     Die 'FEED must be zero-day or oss'
+}
+
+# --- Third-party scanners (ClamAV) --------------------------------------------
+
+$scannerNames = @($Scanners -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($sName in $scannerNames) {
+    if ($sName -notin @('clamav', 'malcontent', 'guarddog', 'none')) {
+        Die "SCANNERS names unknown scanner $sName; known: clamav,malcontent,guarddog,none"
+    }
+}
+
+function Invoke-ClamdCommand([string]$Addr, [int]$Port, [string]$Command, [int]$TimeoutMs = 10000) {
+    $client = [System.Net.Sockets.TcpClient]::new()
+    try {
+        $async = $client.BeginConnect($Addr, $Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { return $null }
+        $client.EndConnect($async)
+        $client.ReceiveTimeout = $TimeoutMs
+        $client.SendTimeout = $TimeoutMs
+        $stream = $client.GetStream()
+        $req = [System.Text.Encoding]::ASCII.GetBytes($Command + "`0")
+        $stream.Write($req, 0, $req.Length)
+        $buf = New-Object byte[] 4096
+        $ms = [System.IO.MemoryStream]::new()
+        while ($ms.Length -lt 65536) {
+            $n = $stream.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $nul = [Array]::IndexOf($buf, [byte]0, 0, $n)
+            if ($nul -ge 0) {
+                $ms.Write($buf, 0, $nul)
+                break
+            }
+            $ms.Write($buf, 0, $n)
+        }
+        return [System.Text.Encoding]::UTF8.GetString($ms.ToArray()).Trim()
+    } catch {
+        return $null
+    } finally {
+        $client.Close()
+    }
+}
+
+function Get-ClamdDbStatus([string]$Addr, [int]$Port, [double]$MaxAgeHours) {
+    $reply = Invoke-ClamdCommand $Addr $Port 'zVERSION' 10000
+    if (-not $reply) { return @{ Fresh = $false; Info = 'clamd unreachable' } }
+    $parts = $reply -split '/', 3
+    if ($parts.Count -lt 3 -or [string]::IsNullOrWhiteSpace($parts[1]) -or [string]::IsNullOrWhiteSpace($parts[2])) {
+        return @{ Fresh = $false; Info = "no database version in reply: $reply" }
+    }
+    $dateText = ($parts[2].Trim() -replace '\s+', ' ')
+    $formats = @('ddd MMM d HH:mm:ss yyyy', 'ddd MMM dd HH:mm:ss yyyy')
+    $parsed = [DateTime]::MinValue
+    if (-not [DateTime]::TryParseExact($dateText, $formats, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {
+        return @{ Fresh = $false; Info = "unparseable database timestamp in reply: $reply" }
+    }
+    $ageHours = ([DateTime]::Now - $parsed).TotalHours
+    $displayAge = [Math]::Max(0.0, $ageHours).ToString('F1', [Globalization.CultureInfo]::InvariantCulture)
+    return @{ Fresh = ($ageHours -le $MaxAgeHours); Info = "$reply (age ${displayAge}h)" }
+}
+
+function Find-ClamAvExe([string]$Name) {
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $dirs = @(
+        (Join-Path $env:ProgramFiles 'ClamAV'),
+        'C:\Program Files\ClamAV',
+        'C:\ClamAV',
+        (Join-Path $env:ProgramData 'chocolatey\lib\clamav\tools')
+    )
+    foreach ($d in $dirs) {
+        $candidate = Join-Path $d "$Name.exe"
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
+
+function Update-ClamAvConf([string]$Path, [hashtable]$Defaults, [hashtable]$Force) {
+    $original = [IO.File]::ReadAllText($Path)
+    $lines = @($original -split "\r?\n")
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in $lines) {
+        if ($line -match '^\s*Example(\s|$)') {
+            $out.Add('#Example')
+            continue
+        }
+        $skip = $false
+        foreach ($key in $Force.Keys) {
+            if ($line -match "^\s*$([regex]::Escape($key))\s") { $skip = $true; break }
+        }
+        if (-not $skip) { $out.Add($line) }
+    }
+    foreach ($key in $Defaults.Keys) {
+        $hasKey = $out | Where-Object { $_ -match "^\s*$([regex]::Escape($key))\s" } | Select-Object -First 1
+        if (-not $hasKey) { $out.Add("$key $($Defaults[$key])") }
+    }
+    foreach ($key in $Force.Keys) {
+        $out.Add("$key $($Force[$key])")
+    }
+    $updated = ($out -join "`r`n").TrimEnd() + "`r`n"
+    if ($updated -ne $original) {
+        [IO.File]::WriteAllText($Path, $updated)
+        return $true
+    }
+    return $false
+}
+
+function Ensure-ClamAvService([string]$PreferredName, [string[]]$Aliases, [string]$Exe, [string]$AppArgs, [string]$WorkDir, [bool]$Restart) {
+    $existing = $null
+    foreach ($name in @($PreferredName) + $Aliases) {
+        $svcObj = Get-Service $name -ErrorAction SilentlyContinue
+        if ($svcObj) { $existing = $svcObj; break }
+    }
+    $svcName = if ($existing) { $existing.Name } else { $PreferredName }
+    if (-not $existing) {
+        Log "Installing Windows service $svcName"
+        & $nssm install $svcName $Exe | Out-Null
+        if ($LASTEXITCODE -ne 0) { Die "could not install service $svcName" }
+        & $nssm set $svcName AppParameters $AppArgs | Out-Null
+        & $nssm set $svcName AppDirectory $WorkDir | Out-Null
+        & $nssm set $svcName Start SERVICE_AUTO_START | Out-Null
+        & $nssm set $svcName AppExit Default Restart | Out-Null
+        & $nssm set $svcName AppRestartDelay 10000 | Out-Null
+    }
+    if ($Restart -and $existing -and $existing.Status -eq 'Running') {
+        Restart-Service -Name $svcName -Force
+    } elseif (-not $existing -or $existing.Status -ne 'Running') {
+        Start-Service -Name $svcName
+    }
+    return $svcName
+}
+
+function Ensure-ClamAv {
+    $clamdMax = if ($env:CLAMD_MAX) { $env:CLAMD_MAX } else { '1024M' }
+    $clamdWait = if ($env:CLAMD_WAIT) { [int]$env:CLAMD_WAIT } else { 600 }
+    $maxAgeHours = if ($env:CLAMAV_MAX_DB_AGE_HOURS) { [double]$env:CLAMAV_MAX_DB_AGE_HOURS } else { 48.0 }
+
+    $clamdExe = Find-ClamAvExe 'clamd'
+    $freshclamExe = Find-ClamAvExe 'freshclam'
+    if (-not $clamdExe -or -not $freshclamExe) {
+        $winget = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue
+        $choco = Get-Command choco -CommandType Application -ErrorAction SilentlyContinue
+        if ($winget) {
+            Log 'Installing ClamAV (winget Cisco.ClamAV)'
+            & $winget.Source install --id Cisco.ClamAV --exact --silent --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -ne 0) { Die 'could not install ClamAV via winget' }
+        } elseif ($choco) {
+            Log 'Installing ClamAV (choco clamav)'
+            & $choco.Source install clamav -y
+            if ($LASTEXITCODE -ne 0) { Die 'could not install ClamAV via choco' }
+        } else {
+            Die 'ClamAV (clamd.exe and freshclam.exe) is required; install Cisco.ClamAV via winget or choco'
+        }
+        $clamdExe = Find-ClamAvExe 'clamd'
+        $freshclamExe = Find-ClamAvExe 'freshclam'
+        if (-not $clamdExe -or -not $freshclamExe) {
+            Die 'ClamAV installed but clamd.exe or freshclam.exe was not found'
+        }
+    }
+
+    $clamDir = Split-Path -Parent $clamdExe
+    $clamdConf = Join-Path $clamDir 'clamd.conf'
+    $freshclamConf = Join-Path $clamDir 'freshclam.conf'
+    foreach ($pair in @(@($clamdConf, 'clamd.conf.sample'), @($freshclamConf, 'freshclam.conf.sample'))) {
+        if (-not (Test-Path -LiteralPath $pair[0])) {
+            foreach ($sample in @((Join-Path $clamDir "conf_examples\$($pair[1])"), (Join-Path $clamDir $pair[1]))) {
+                if (Test-Path -LiteralPath $sample) {
+                    Copy-Item -LiteralPath $sample -Destination $pair[0]
+                    break
+                }
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $clamdConf)) { Die "no clamd.conf found in $clamDir" }
+    if (-not (Test-Path -LiteralPath $freshclamConf)) { Die "no freshclam.conf found in $clamDir" }
+
+    $restartClamd = Update-ClamAvConf $clamdConf @{ TCPAddr = '127.0.0.1'; TCPSocket = '3310' } @{
+        StreamMaxLength = $clamdMax
+        MaxFileSize     = $clamdMax
+        MaxScanSize     = $clamdMax
+    }
+    $notifyTarget = if ($clamdConf -match '\s') { "`"$clamdConf`"" } else { $clamdConf }
+    $restartFreshclam = Update-ClamAvConf $freshclamConf @{
+        DatabaseMirror = 'database.clamav.net'
+        Checks         = '24'
+    } @{
+        NotifyClamd    = $notifyTarget
+    }
+
+    $clamdText = [IO.File]::ReadAllText($clamdConf)
+    $tcpAddr = if ($clamdText -match '(?m)^\s*TCPAddr\s+(\S+)') { $Matches[1] } else { '127.0.0.1' }
+    $tcpPort = if ($clamdText -match '(?m)^\s*TCPSocket\s+(\d+)') { [int]$Matches[1] } else { 3310 }
+
+    $freshText = [IO.File]::ReadAllText($freshclamConf)
+    $dbDir = if ($freshText -match '(?m)^\s*DatabaseDirectory\s+"?([^"\r\n]+)"?') { $Matches[1].Trim() } else { Join-Path $clamDir 'database' }
+    if (-not (Test-Path -LiteralPath (Join-Path $dbDir 'daily.cvd')) -and -not (Test-Path -LiteralPath (Join-Path $dbDir 'daily.cld'))) {
+        Log 'Downloading ClamAV signature databases (first run, ~110 MiB)'
+        & $freshclamExe "--config-file=$freshclamConf"
+        if ($LASTEXITCODE -ne 0) { Die 'freshclam could not download the signature databases' }
+    }
+
+    $fcSvc = Ensure-ClamAvService 'clamav-freshclam' @('freshclam', 'ClamAV FreshClam') $freshclamExe "-d --config-file=`"$freshclamConf`"" $clamDir $restartFreshclam
+    $clamdSvc = Ensure-ClamAvService 'clamav-clamd' @('clamd', 'ClamAV') $clamdExe "--config-file=`"$clamdConf`"" $clamDir $restartClamd
+
+    $waited = 0
+    while ((Invoke-ClamdCommand $tcpAddr $tcpPort 'zPING' 5000) -ne 'PONG') {
+        if ($waited -ge $clamdWait) { Die "clamd did not answer on ${tcpAddr}:${tcpPort} within ${clamdWait}s" }
+        Start-Sleep -Seconds 2
+        $waited += 2
+    }
+
+    $status = Get-ClamdDbStatus $tcpAddr $tcpPort $maxAgeHours
+    if (-not $status.Fresh) {
+        Log "ClamAV signature database is stale ($($status.Info)); running freshclam to update"
+        Stop-Service -Name $fcSvc -Force -ErrorAction SilentlyContinue
+        & $freshclamExe "--config-file=$freshclamConf"
+        $fcRc = $LASTEXITCODE
+        Start-Service -Name $fcSvc -ErrorAction SilentlyContinue
+        $reloaded = Invoke-ClamdCommand $tcpAddr $tcpPort 'zRELOAD' 10000
+        if (-not $reloaded -or -not $reloaded.StartsWith('RELOADING')) {
+            Restart-Service -Name $clamdSvc -Force
+        }
+        $reloadWait = if ($fcRc -ne 0 -and $clamdWait -gt 10) { 10 } else { $clamdWait }
+        $waited = 0
+        while ($true) {
+            $status = Get-ClamdDbStatus $tcpAddr $tcpPort $maxAgeHours
+            if ($status.Fresh) { break }
+            if ($waited -ge $reloadWait) {
+                Die "ClamAV signature database is not within ${maxAgeHours}h ($($status.Info)); check freshclam and network access"
+            }
+            Start-Sleep -Seconds 2
+            $waited += 2
+        }
+    }
+    Log "ClamAV ready: clamd on ${tcpAddr}:${tcpPort} ($($status.Info))"
+}
+
+if ($scannerNames -contains 'clamav') {
+    Ensure-ClamAv
 }
 
 # --- Retire atomscan ----------------------------------------------------------
@@ -296,6 +536,7 @@ if ($Mode -eq 'worker') {
 }
 if ($env:WORKERS) { $arguments += @('--workers', $env:WORKERS) }
 if ($env:MAX_RSS_GB) { $arguments += @('--max-rss-gb', $env:MAX_RSS_GB) }
+if ($Scanners) { $arguments += @('--scanners', $Scanners) }
 $svcArgs = ($arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
 $configuration = [ordered]@{}
 foreach ($key in @('BIND','ALLOW_CIDR','WORKERS','DATA_DIR','MAX_RSS_GB','IDLE','MEMORY_MAX','MEMORY_LOW','IDLE_MEMORY_MAX','NICE')) {
@@ -307,6 +548,7 @@ foreach ($key in @('BIND','ALLOW_CIDR','WORKERS','DATA_DIR','MAX_RSS_GB','IDLE',
 $named = -split [string]$env:DEPLOY_NAMED
 if ($named -contains 'LLM') { $configuration['LLM'] = [string]$Llm }
 if ($named -contains 'LLM_MODEL') { $configuration['LLM_MODEL'] = [string]$LlmModel }
+if ($named -contains 'SCANNERS') { $configuration['SCANNERS'] = [string]$Scanners }
 if ($Feed) { $configuration['FEED'] = $Feed }
 if ($TraitsDir) { $configuration['TRAITS_DIR'] = $TraitsDir }
 if ($named -contains 'HOPPER') {

@@ -72,9 +72,17 @@ with `SCANNERS=` naming some, install them.
 
 | Scanner | `class` | Its own fields |
 | --- | --- | --- |
-| `clamav` | `hostile` for a signature, `suspicious` for ClamAV's hedges (`PUA.*`, `Heuristics.*`), `benign` for none | `signature`; `engine` and `db`, from clamd's `VERSION` at scan time |
+| `clamav` | `hostile` for a malware signature, `suspicious` for ClamAV's hedges (`PUA.*`, `Heuristics.*`) and grayware categories (`Adware`, `Packed`, `Tool`, `Joke`), `benign` for none | `signature`; `engine` and `db`, from clamd's `VERSION` at scan time |
 | `malcontent` | its worst file's risk: `critical` is hostile, `high` suspicious, anything lower benign | `risk`, how many `files` reached it, and up to five `behaviors` at that risk; `engine`, and `ruleset` (the same version: its rules ship inside it) |
 | `guarddog` | its risk score (0–10): 7 and up hostile, 5 and up suspicious, else benign | `risk`, GuardDog's `label` for it, and up to five `threats` (the threat rules that fired); `engine` and `ruleset` as for malcontent |
+
+ClamAV runs only on file types where its signature database has meaningful
+coverage: native executables (`pe`, `ne`, `elf`, `macho`), Office/PDF/CHM
+documents (`ole_doc`, `ooxml`, `rtf`, `pdf`, `chm`), and binary-carrying
+installers and archives (`msi`, `cab`, `dmg`, `pkg_macos`, `iso`,
+`apk_android`, `deb`, `rpm`, `nupkg`, `lnk`, `zip`, `rar`, `7z`, `tar*`,
+`gz`, `bz2`, `xz`). Source code, scripts, configs, media, and source-package
+ecosystems are skipped without contacting clamd.
 
 GuardDog reads only the packages it knows: npm packages, Python wheels,
 sdists and eggs, Go modules and Ruby gems. For anything else it does not run

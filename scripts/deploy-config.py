@@ -64,9 +64,9 @@ def arguments(mode, url, home):
             args += [flag, os.environ[key]]
     if mode == "worker" and os.environ.get("DATA_DIR"):
         args += ["--data-dir", os.environ["DATA_DIR"]]
-    # Absent means postdoc's default: every scanner, each checked at startup.
-    if os.environ.get("SCANNERS"):
-        args += ["--scanners", os.environ["SCANNERS"]]
+    # ClamAV is required on deploys when SCANNERS is unset.
+    scanners = os.environ.get("SCANNERS") or "clamav"
+    args += ["--scanners", scanners]
     return args
 
 

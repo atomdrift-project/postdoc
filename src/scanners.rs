@@ -15,8 +15,10 @@
 //! A scanner that ran always reports: a failure is `{"outcome":"error"}` (or
 //! `timeout`, or `unsupported`), which leaves its last good finding standing.
 //! One that did not run is left out, which hopper reads as no statement.
-//! GuardDog reads only the packages it knows (npm, PyPI, Go, RubyGems); for
-//! anything else it does not run.
+//! ClamAV runs only on file types where its rules have coverage (native
+//! binaries, Office/PDF/CHM documents, and binary-carrying archives and
+//! installers); GuardDog reads only the packages it knows (npm, PyPI, Go,
+//! RubyGems). For anything else neither runs.
 
 mod clamav;
 mod guarddog;
@@ -26,6 +28,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -162,7 +165,7 @@ impl Scanners {
         let mut args = Vec::new();
         if let Some(clamd) = &self.clamav {
             names.push("clamav");
-            args.extend([OsString::from("--clamav"), clamd.socket().into()]);
+            args.extend([OsString::from("--clamav"), clamd.arg()]);
         }
         if let Some(mal) = &self.malcontent {
             names.push("malcontent");
@@ -189,10 +192,62 @@ impl Scanners {
         self.clamav.is_none() && self.malcontent.is_none() && self.guarddog.is_none()
     }
 
+    /// Run `analyze` (native analysis) in parallel with ClamAV when enabled and
+    /// `input` looks covered, then record ClamAV's opinion and run any other
+    /// configured scanners (`malcontent`, `guarddog`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from `analyze`.
+    pub fn run_with<F>(
+        &self,
+        input: Input<'_>,
+        file_type_hint: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        analyze: F,
+    ) -> Result<ScanResult>
+    where
+        F: FnOnce() -> Result<ScanResult>,
+    {
+        let Some(clamd) = &self.clamav else {
+            let mut result = analyze()?;
+            self.run(&mut result, input);
+            return Ok(result);
+        };
+        let prescan = clamav::should_prescan(input, file_type_hint);
+        let (result, clamav_outcome) = if prescan {
+            std::thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    let started = Instant::now();
+                    let opinion = clamd.scan_raw(input, cancel);
+                    (opinion, started.elapsed())
+                });
+                let result = analyze();
+                let clam = handle.join().ok();
+                (result, clam)
+            })
+        } else {
+            (analyze(), None)
+        };
+        let mut result = result?;
+        self.record_all(&mut result, input, clamav_outcome, cancel);
+        Ok(result)
+    }
+
     /// Run every scanner on `input` and record each one's opinion on
     /// `result`'s upload. Nothing happens when the result was not classified
     /// for upload.
     pub fn run(&self, result: &mut ScanResult, input: Input<'_>) {
+        self.record_all(result, input, None, None);
+    }
+
+    fn record_all(
+        &self,
+        result: &mut ScanResult,
+        input: Input<'_>,
+        clamav_outcome: Option<(Value, Duration)>,
+        cancel: Option<&AtomicBool>,
+    ) {
         if self.is_empty() {
             return;
         }
@@ -201,8 +256,8 @@ impl Scanners {
         let Some(doc) = result.upload.as_mut() else {
             return;
         };
-        let mut record = |scanner: Scanner, object: Value, started: Instant| {
-            tracing::info!(sha256, ?scanner, elapsed_ms = scan::duration_ms(started.elapsed()), opinion = %object, "scanned");
+        let mut record = |scanner: Scanner, object: Value, elapsed: Duration| {
+            tracing::info!(sha256, ?scanner, elapsed_ms = scan::duration_ms(elapsed), opinion = %object, "scanned");
             if let Err(e) = doc.set_scanner(scanner, object) {
                 // The scanner ran, so it reports something: a failure, which
                 // keeps its last finding.
@@ -213,18 +268,24 @@ impl Scanners {
                 );
             }
         };
-        if let Some(clamd) = &self.clamav {
-            let started = Instant::now();
-            record(Scanner::Clamav, clamd.scan(input), started);
+        if let Some(clamd) = &self.clamav
+            && clamav::supported(&file_type)
+        {
+            let (object, elapsed) = clamav_outcome.unwrap_or_else(|| {
+                let started = Instant::now();
+                let object = clamd.scan_raw(input, cancel);
+                (object, started.elapsed())
+            });
+            record(Scanner::Clamav, object, elapsed);
         }
         if let Some(mal) = &self.malcontent {
             let started = Instant::now();
-            record(Scanner::Malcontent, mal.scan(input), started);
+            record(Scanner::Malcontent, mal.scan(input), started.elapsed());
         }
         if let Some(dog) = &self.guarddog {
             let started = Instant::now();
             if let Some(object) = dog.scan(input, &file_type) {
-                record(Scanner::Guarddog, object, started);
+                record(Scanner::Guarddog, object, started.elapsed());
             }
         }
     }

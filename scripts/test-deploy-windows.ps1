@@ -9,6 +9,7 @@ $env:LLM='https://llm.example/v1'
 $env:LLM_MODEL='test/model'
 $env:WORKERS='4'
 $env:SCAN_LLM_KEY='private-test-key'
+$env:SCANNERS='none'
 @{exists=$false;running=$false;starts=0;calls=@()} | ConvertTo-Json -Depth 10 | Set-Content $env:WINDOWS_DEPLOY_TEST_STATE
 foreach($name in @('hopper','scan','llm','openrouter','rules')) { [IO.File]::WriteAllText("$fixture/tokens/$name", "$name fake token") }
 [IO.File]::WriteAllText("$fixture/target/release/postdoc.exe", 'fake release binary')
@@ -44,6 +45,7 @@ if(($s.calls | ConvertTo-Json -Depth 10) -match 'private-test-key'){throw 'crede
 if([IO.File]::ReadAllText("$fixture/programdata/Atomdrift/postdoc/.tok/llm").Trim() -ne 'private-test-key'){throw 'explicit LLM credential was not installed'}
 $parametersCall=@($s.calls | Where-Object { $_[0] -eq 'set' -and $_[2] -eq 'AppParameters' })[0]
 if($parametersCall[3] -notmatch '"--feed" "zero-day"'){throw 'zero-day feed not named'}
+if($parametersCall[3] -notmatch '"--scanners" "none"'){throw 'scanners flag not passed'}
 if((Get-Content "$fixture/programdata/Atomdrift/postdoc/AppData/Roaming/atomdrift/isotope13-api.json" -Raw | ConvertFrom-Json).token -ne 'rules fake token'){throw 'rules token was not installed'}
 if(($s.calls | ConvertTo-Json -Depth 10) -match 'rules fake token'){throw 'rules token leaked through NSSM arguments'}
 [IO.File]::WriteAllText("$fixture/tokens/hopper",'rotated fake hopper token')

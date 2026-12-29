@@ -21,6 +21,46 @@ use super::{
 
 const BASELINE_MAX_AGE: u64 = 48 * 60 * 60;
 
+// Scan prefixes the worker name with "scan+" in the upload sidecar.
+// Preserve that convention so Hopper also recognizes a fetched dependency.
+const BASELINE_PREFIX: &str = "drift-baseline+";
+
+fn comparison_target(provenance: &[u8], sha256: &str, forced_rescan: bool) -> Option<Purl> {
+    #[derive(serde::Deserialize)]
+    struct Sidecar {
+        fetch: Fetch,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fetch {
+        collector: String,
+    }
+
+    let purl = scan::provenance::artifact_purl(provenance, sha256)?;
+    if purl.version().is_none() || purl.qualifier("download_url").is_some() {
+        return None;
+    }
+    // A user-requested rescan makes these bytes the target in their own right.
+    if forced_rescan {
+        return Some(purl);
+    }
+    // A first scan triggered by our own discovery is the end of the pair.
+    // Ordinary fetched packages can still be comparison targets.
+    let baseline = serde_json::from_slice::<Sidecar>(provenance).is_ok_and(|s| {
+        s.fetch
+            .collector
+            .strip_prefix("scan+")
+            .is_some_and(|name| name.starts_with(BASELINE_PREFIX))
+    });
+    (!baseline).then_some(purl)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Discover,
+    Renew,
+    Skip,
+}
+
 #[derive(Default, serde::Deserialize)]
 struct BaselineArtifact {
     sha256: String,
@@ -32,6 +72,22 @@ struct BaselineArtifact {
 }
 
 impl BaselineArtifact {
+    fn action(&self, ruleset: &str, now: u64) -> Action {
+        if !self.has_result {
+            // Held bytes are already awaiting a first scan. A provisional
+            // result would take that job out of Hopper's queue.
+            if self.held {
+                Action::Skip
+            } else {
+                Action::Discover
+            }
+        } else if self.reusable(ruleset, now) {
+            Action::Skip
+        } else {
+            Action::Renew
+        }
+    }
+
     fn reusable(&self, ruleset: &str, now: u64) -> bool {
         self.has_result
             && (self.traits_version.as_deref() == Some(ruleset)
@@ -70,12 +126,13 @@ pub(super) fn start(
     provenance: Option<&[u8]>,
     sha256: &str,
     label: &str,
-    refresh: bool,
+    forced_rescan: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Option<Preparation> {
-    let purl = provenance
-        .and_then(|bytes| scan::provenance::artifact_purl(bytes, sha256))
-        .filter(|purl| purl.version().is_some() && purl.qualifier("download_url").is_none())?;
+    let purl = comparison_target(provenance?, sha256, forced_rescan)?;
+    // A forced rescan may read its predecessor, but never schedules or
+    // refreshes it. Only the requested target can get a new comparison.
+    let refresh = !forced_rescan;
     let shared = Arc::clone(shared);
     let cancel = Arc::clone(cancel);
     let label = label.to_owned();
@@ -321,10 +378,10 @@ fn compare(
         "baseline analysis digest changed"
     );
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let needs_refresh = baseline
+    let action = baseline
         .stamp
         .as_ref()
-        .is_some_and(|stamp| !stamp.reusable(doc.ruleset(), now));
+        .map_or(Action::Skip, |stamp| stamp.action(doc.ruleset(), now));
 
     // Both reports already exist. Build the comparison before giving the old
     // report to the ordinary classifier on the refresh path.
@@ -344,7 +401,7 @@ fn compare(
         report,
     )?;
     check_revision()?;
-    let refresh = if needs_refresh && check_cancelled(cancel).is_ok() {
+    let refresh = if action == Action::Renew && check_cancelled(cancel).is_ok() {
         mark("drift:classify-baseline");
         match classify_analyzed_file(
             old_path,
@@ -391,55 +448,75 @@ fn compare(
             tracing::info!(sha256 = %result.sha256, %error, "drift opinion unavailable");
         }
     }
-    let missing = baseline.stamp.is_some_and(|stamp| !stamp.held);
-    Ok(refresh.map(|result| Refresh {
-        result,
-        source: missing.then_some((baseline.locator, baseline.url)),
-        elapsed: started.elapsed(),
+    if action == Action::Discover {
+        check_cancelled(cancel)?;
+    } else if refresh.is_none() {
+        return Ok(None);
+    }
+    if baseline.stamp.is_some_and(|stamp| stamp.held) {
+        return Ok(refresh.map(|result| {
+            Refresh::Renew(Box::new(Verdict {
+                result,
+                deps: Vec::new(),
+                elapsed: started.elapsed(),
+            }))
+        }));
+    }
+
+    // A discovery carries only bytes and provenance, so Hopper runs a
+    // normal first scan with its own LLM admission. A stale verdict can be
+    // renewed in place even if Hopper also needs its bytes restored.
+    let stamp = refresh.as_ref().unwrap_or(result);
+    let version = stamp.version.clone();
+    let analyzed_at = stamp.analyzed_at.clone();
+    let mut dep = DepResult {
+        sha256: baseline.sha256,
+        locator: baseline.locator,
+        url: baseline.url,
+        size: baseline.artifact.reservation.size,
+        provenance: None,
+        verdict: None,
+        members: Default::default(),
+        upload: None,
+    };
+    if let Some(renewal) = refresh {
+        dep.verdict = renewal.upload.as_ref().and_then(|doc| doc.verdict());
+        dep.members = renewal.embedded_files;
+        dep.upload = renewal.upload;
+    }
+    Ok(Some(Refresh::Upload {
+        version,
+        analyzed_at,
+        dep: Box::new(dep),
     }))
 }
 
-pub(super) struct Refresh {
-    result: ScanResult,
-    source: Option<(String, String)>,
-    elapsed: Duration,
+pub(super) enum Refresh {
+    Upload {
+        version: String,
+        analyzed_at: String,
+        dep: Box<DepResult>,
+    },
+    Renew(Box<Verdict>),
 }
 
 impl Refresh {
     pub(super) async fn publish(self, hopper: &Hopper) {
-        let Self {
-            result,
-            source,
-            elapsed,
-        } = self;
-        if let Some((locator, url)) = source {
-            // Reuse the worker's dependency reconciliation for baseline bytes
-            // Hopper has not yet ingested, along with their verified verdict.
-            let dep = DepResult {
-                sha256: result.sha256,
-                locator,
-                url,
-                size: result.size_bytes,
-                provenance: None,
-                verdict: result.upload.as_ref().and_then(|doc| doc.verdict()),
-                members: result.embedded_files,
-                upload: result.upload,
-            };
-            hopper
-                .sync_dependencies(result.version, result.analyzed_at, vec![dep])
-                .await;
-        } else {
-            let sha256 = result.sha256.clone();
-            hopper
-                .post_result(
-                    &sha256,
-                    Post::Verdict(Verdict {
-                        result,
-                        deps: Vec::new(),
-                        elapsed,
-                    }),
-                )
-                .await;
+        match self {
+            Self::Upload {
+                version,
+                analyzed_at,
+                dep,
+            } => {
+                let worker = format!("{BASELINE_PREFIX}{}", hopper.worker);
+                hopper
+                    .sync_dependencies(worker, version, analyzed_at, vec![*dep])
+                    .await;
+            }
+            Self::Renew(verdict) => {
+                let sha256 = verdict.result.sha256.clone();
+                hopper.post_result(&sha256, Post::Verdict(*verdict)).await;
+            }
         }
     }
 }
@@ -617,6 +694,44 @@ async fn cancelled(cancel: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_discovered_predecessor_only_becomes_a_target_on_explicit_rescan() -> Result<()> {
+        let target = |collector: &str, forced_rescan: bool| -> Result<Option<Purl>> {
+            let upload = scan::provenance::Upload {
+                filename: "example.1.2.3.nupkg",
+                sha256: "abc",
+                size_bytes: 100,
+                at: "2026-12-01T00:00:00Z",
+                collector,
+                purl: Some("pkg:nuget/Example@1.2.3"),
+                url: "https://example.org/example.1.2.3.nupkg",
+            };
+            Ok(comparison_target(
+                &upload.sidecar(None, &[])?,
+                upload.sha256,
+                forced_rescan,
+            ))
+        };
+        let baseline = format!("scan+{BASELINE_PREFIX}worker");
+        assert!(target("forager", false)?.is_some());
+        assert!(target("scan+ordinary-worker", false)?.is_some());
+        assert!(target(&baseline, false)?.is_none());
+        assert!(target(&baseline, true)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn first_scan_belongs_to_hopper_and_only_stale_results_are_renewed() {
+        let mut stamp = BaselineArtifact::default();
+        assert_eq!(stamp.action("current", 0), Action::Discover);
+        stamp.held = true;
+        assert_eq!(stamp.action("current", 0), Action::Skip);
+        stamp.has_result = true;
+        assert_eq!(stamp.action("current", 0), Action::Renew);
+        stamp.traits_version = Some("current".into());
+        assert_eq!(stamp.action("current", 0), Action::Skip);
+    }
 
     #[test]
     fn baseline_reuse_accepts_same_rules_or_a_recent_confirmation() {

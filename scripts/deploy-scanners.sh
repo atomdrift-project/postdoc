@@ -32,6 +32,8 @@ CLAMAV_DB_DIRS="/var/lib/clamav /var/db/clamav"
 # freshclam to fetch them.
 CLAMD_WAIT=${CLAMD_WAIT:-600}
 FRESHCLAM_WAIT=${FRESHCLAM_WAIT:-600}
+# Maximum acceptable age of ClamAV's loaded signature database, in hours.
+CLAMAV_MAX_DB_AGE_HOURS=${CLAMAV_MAX_DB_AGE_HOURS:-48}
 # The largest artifact clamd scans. Lower than postdoc's own body limit
 # (--max-size-mb, 8192 by default): a larger artifact goes unscanned by clamd.
 # Packaged limits are 25-100M, past which clamd refuses the stream.
@@ -97,7 +99,10 @@ scanner_program() {
 # freshclam from starting, and give it `$2 $3` when it sets no `$2`.
 clamav_configure() {
     conf=$1
-    $SUDO sed -i.postdoc-bak -e 's/^Example/#Example/' "$conf" && $SUDO rm -f "$conf.postdoc-bak"
+    $SUDO sed -i.postdoc-bak \
+        -e 's/^[[:space:]]*Example$/#Example/' \
+        -e 's/^[[:space:]]*Example[[:space:]]/#Example /' \
+        "$conf" && $SUDO rm -f "$conf.postdoc-bak"
     if [ -n "${2:-}" ] && ! grep -q "^[[:space:]]*$2[[:space:]]" "$conf"; then
         printf '%s %s\n' "$2" "$3" | $SUDO tee -a "$conf" >/dev/null
     fi
@@ -110,6 +115,22 @@ clamav_set() {
     [ "$current" != "$3" ] || return 1
     $SUDO sed -i.postdoc-bak -e "/^[[:space:]]*$2[[:space:]]/d" "$1" && $SUDO rm -f "$1.postdoc-bak"
     printf '%s %s\n' "$2" "$3" | $SUDO tee -a "$1" >/dev/null
+}
+
+# Configure freshclam for automatic updates that notify clamd. Succeeds
+# (returns 0) only when that changed the file.
+clamav_configure_freshclam() {
+    conf=$1
+    clamd_conf=$2
+    before="${DEPLOY_TMP:-/tmp}/freshclam.conf.before.$$"
+    $SUDO cat "$conf" > "$before"
+    clamav_configure "$conf" DatabaseMirror database.clamav.net
+    clamav_configure "$conf" Checks 24
+    clamav_set "$conf" NotifyClamd "$clamd_conf" || true
+    changed=1
+    if ! $SUDO cmp -s "$before" "$conf"; then changed=0; fi
+    rm -f "$before"
+    return "$changed"
 }
 
 # The socket a clamd configuration names.
@@ -129,6 +150,61 @@ s.settimeout(5)
 s.connect(sys.argv[1])
 s.sendall(b"zPING\0")
 sys.exit(s.recv(8) != b"PONG\0")
+' "$1" 2>/dev/null
+}
+
+# Query clamd's VERSION and verify its loaded signature database is within
+# CLAMAV_MAX_DB_AGE_HOURS. Prints the version and age; exits 0 when fresh,
+# 1 when stale, 2 when unreachable or unparseable.
+clamd_db_status() {
+    [ -S "$1" ] || return 2
+    $SUDO python3 -c '
+import socket, sys, time
+sock, max_hours = sys.argv[1], float(sys.argv[2])
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(10)
+    s.connect(sock)
+    s.sendall(b"zVERSION\0")
+    chunks = []
+    while True:
+        data = s.recv(4096)
+        if not data:
+            break
+        chunks.append(data)
+        if b"\0" in data:
+            break
+    s.close()
+except OSError as exc:
+    print(f"clamd unreachable: {exc}")
+    sys.exit(2)
+raw = b"".join(chunks).split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+parts = raw.split("/", 2)
+if len(parts) < 3 or not parts[1].strip() or not parts[2].strip():
+    print(f"no database version in reply: {raw!r}")
+    sys.exit(2)
+try:
+    ts = time.mktime(time.strptime(parts[2].strip(), "%a %b %d %H:%M:%S %Y"))
+except ValueError:
+    print(f"unparseable database timestamp in reply: {raw!r}")
+    sys.exit(2)
+age_hours = (time.time() - ts) / 3600.0
+print(f"{raw} (age {max(0.0, age_hours):.1f}h)")
+sys.exit(0 if age_hours <= max_hours else 1)
+' "$1" "$CLAMAV_MAX_DB_AGE_HOURS" 2>/dev/null
+}
+
+# Ask clamd to reload its signature databases from disk.
+clamd_reload() {
+    [ -S "$1" ] || return 1
+    $SUDO python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect(sys.argv[1])
+s.sendall(b"zRELOAD\0")
+reply = s.recv(64).split(b"\0", 1)[0]
+sys.exit(0 if reply.startswith(b"RELOADING") else 1)
 ' "$1" 2>/dev/null
 }
 
@@ -155,22 +231,110 @@ clamav_wait_databases() {
     done
 }
 
+# Print the first of the given systemd units that exists.
+clamav_systemd_unit() {
+    for unit in "$@"; do
+        if $SUDO systemctl cat "$unit" >/dev/null 2>&1; then
+            printf '%s\n' "$unit"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Enable and start the first of the given systemd units that exists; with
 # --restart, restart it, so a running one reads a changed configuration.
 clamav_systemd_start() {
     restart=""
     if [ "$1" = --restart ]; then restart=1; shift; fi
-    for unit in "$@"; do
-        if $SUDO systemctl cat "$unit" >/dev/null 2>&1; then
-            if [ -n "$restart" ]; then
-                { $SUDO systemctl enable "$unit" && $SUDO systemctl restart "$unit"; } || die "could not restart $unit"
-            else
-                $SUDO systemctl enable --now "$unit" || die "could not start $unit"
-            fi
-            return 0
+    if unit=$(clamav_systemd_unit "$@"); then
+        if [ -n "$restart" ]; then
+            { $SUDO systemctl enable "$unit" && $SUDO systemctl restart "$unit"; } || die "could not restart $unit"
+        else
+            $SUDO systemctl enable --now "$unit" || die "could not start $unit"
         fi
-    done
+        return 0
+    fi
     die "none of $* is installed; start clamd and freshclam by hand, or deploy without clamav in SCANNERS"
+}
+
+# Install and load a LaunchDaemon that runs freshclam every 4 hours on macOS,
+# where Homebrew ships no freshclam service.
+clamav_ensure_macos_freshclam() {
+    freshclam_bin=$1
+    freshclam_conf=$2
+    plist=${FRESHCLAM_PLIST:-/Library/LaunchDaemons/dev.atomdrift.freshclam.plist}
+    label=dev.atomdrift.freshclam
+    owner=$(id -un)
+    tmp_plist="${DEPLOY_TMP:-/tmp}/freshclam.$$.plist"
+    python3 -c '
+import plistlib, sys
+plist, label, binary, conf, user, log = sys.argv[1:]
+job = {
+    "Label": label,
+    "UserName": user,
+    "ProgramArguments": [binary, "--config-file", conf],
+    "RunAtLoad": True,
+    "StartInterval": 14400,
+    "StandardOutPath": log,
+    "StandardErrorPath": log,
+}
+with open(plist, "wb") as f:
+    plistlib.dump(job, f)
+' "$tmp_plist" "$label" "$freshclam_bin" "$freshclam_conf" "$owner" "${FRESHCLAM_LOG:-/var/log/postdoc-freshclam.log}"
+    changed=0
+    if ! sudo cmp -s "$tmp_plist" "$plist" 2>/dev/null; then
+        sudo install -d -m 0755 "$(dirname "$plist")"
+        sudo install -m 0644 -o root -g wheel "$tmp_plist" "$plist" || die "could not install $plist"
+        changed=1
+    fi
+    rm -f "$tmp_plist"
+    sudo launchctl enable "system/$label" 2>/dev/null || true
+    if [ "$changed" -eq 1 ] && sudo launchctl print "system/$label" >/dev/null 2>&1; then
+        sudo launchctl bootout "system/$label" 2>/dev/null || true
+    fi
+    if ! sudo launchctl print "system/$label" >/dev/null 2>&1; then
+        sudo launchctl bootstrap system "$plist" || die "could not load $plist"
+    fi
+}
+
+# Run freshclam directly (pausing any freshclam daemon so it does not hold the
+# log/database lock) and reload clamd so it picks up the new signatures.
+clamav_update_and_reload() {
+    platform=$1
+    socket=$2
+    freshclam_rc=0
+    case "$platform" in
+        Darwin)
+            freshclam || freshclam_rc=$?
+            ;;
+        FreeBSD)
+            $SUDO service clamav-freshclam onestop >/dev/null 2>&1 || true
+            $SUDO freshclam || freshclam_rc=$?
+            $SUDO service clamav-freshclam start || die "could not restart clamav-freshclam"
+            ;;
+        *)
+            fc_unit=$(clamav_systemd_unit clamav-freshclam.service freshclam.service clamav-freshclam-once.timer freshclam.timer || true)
+            case "$fc_unit" in
+                *.service)
+                    $SUDO systemctl stop "$fc_unit" >/dev/null 2>&1 || true
+                    $SUDO freshclam || freshclam_rc=$?
+                    $SUDO systemctl start "$fc_unit" || die "could not restart $fc_unit"
+                    ;;
+                *)
+                    $SUDO freshclam || freshclam_rc=$?
+                    ;;
+            esac
+            ;;
+    esac
+    if ! clamd_reload "$socket"; then
+        case "$platform" in
+            Darwin)  sudo brew services restart clamav || die "could not restart clamd" ;;
+            FreeBSD) $SUDO service clamav-clamd restart || die "could not restart clamav-clamd" ;;
+            *)       clamav_systemd_start --restart clamav-daemon.service clamd@scan.service clamd.service ;;
+        esac
+    fi
+    return "$freshclam_rc"
 }
 
 ensure_clamav() {
@@ -190,7 +354,7 @@ ensure_clamav() {
         default_socket=/run/clamav/clamd.ctl
     fi
 
-    if ! scanner_program clamd >/dev/null; then
+    if ! scanner_program clamd >/dev/null || ! scanner_program freshclam >/dev/null; then
         case "$SCANNER_PKG" in
             apt)        packages="clamav-daemon clamav-freshclam" ;;
             dnf|yum)    packages="clamd clamav-update" ;;
@@ -224,8 +388,16 @@ ensure_clamav() {
         if clamav_set "$clamd_conf" "$limit" "$CLAMD_MAX"; then restart_clamd=--restart; fi
     done
     [ -z "$restart_clamd" ] || log "clamd limits set to $CLAMD_MAX in $clamd_conf"
+    freshclam_conf=""
+    restart_freshclam=""
     for conf in $FRESHCLAM_CONFS; do
-        if [ -e "$conf" ]; then clamav_configure "$conf"; fi
+        if [ -e "$conf" ]; then
+            freshclam_conf=$conf
+            if clamav_configure_freshclam "$conf" "$clamd_conf"; then
+                restart_freshclam=--restart
+            fi
+            break
+        fi
     done
     socket=$(clamav_socket_of "$clamd_conf")
     [ -n "$socket" ] || die "$clamd_conf sets no LocalSocket"
@@ -234,10 +406,14 @@ ensure_clamav() {
     # where freshclam runs as a service it fetches them itself.
     case "$platform" in
         Darwin)
-            # Homebrew ships no freshclam service.
+            # Homebrew ships no freshclam service; install a LaunchDaemon so
+            # signatures stay updated automatically.
             if ! clamav_has_databases; then
                 log "Downloading ClamAV signature databases (first run, ~110 MiB)"
                 freshclam || die "freshclam could not download the signature databases"
+            fi
+            if [ -n "$freshclam_conf" ] && freshclam_bin=$(scanner_program freshclam); then
+                clamav_ensure_macos_freshclam "$freshclam_bin" "$freshclam_conf"
             fi
             install -d "$(dirname "$socket")"
             # Homebrew's clamav service runs clamd as root, so only it is
@@ -247,12 +423,15 @@ ensure_clamav() {
             else
                 sudo brew services start clamav || die "could not start clamd (brew services start clamav)"
             fi
-            log "Run freshclam from time to time: Homebrew schedules no signature updates"
             ;;
         FreeBSD)
             $SUDO sysrc clamav_freshclam_enable=YES clamav_clamd_enable=YES >/dev/null
-            $SUDO service clamav-freshclam status >/dev/null 2>&1 || $SUDO service clamav-freshclam start ||
-                die "could not start clamav-freshclam"
+            if [ -n "$restart_freshclam" ]; then
+                $SUDO service clamav-freshclam restart || die "could not restart clamav-freshclam"
+            else
+                $SUDO service clamav-freshclam status >/dev/null 2>&1 || $SUDO service clamav-freshclam start ||
+                    die "could not start clamav-freshclam"
+            fi
             clamav_wait_databases
             if [ -n "$restart_clamd" ]; then
                 $SUDO service clamav-clamd restart || die "could not restart clamav-clamd"
@@ -262,7 +441,8 @@ ensure_clamav() {
             fi
             ;;
         *)
-            clamav_systemd_start clamav-freshclam.service freshclam.service freshclam.timer
+            # shellcheck disable=SC2086 # empty or one flag
+            clamav_systemd_start $restart_freshclam clamav-freshclam.service freshclam.service clamav-freshclam-once.timer freshclam.timer
             clamav_wait_databases
             # shellcheck disable=SC2086 # empty or one flag
             clamav_systemd_start $restart_clamd clamav-daemon.service clamd@scan.service clamd.service
@@ -275,6 +455,28 @@ ensure_clamav() {
         sleep 2
         waited=$((waited + 2))
     done
+
+    # Verify clamd's loaded signature database is within CLAMAV_MAX_DB_AGE_HOURS
+    # (48h). If stale, run freshclam and reload clamd before failing the deploy.
+    db_info=""
+    if ! db_info=$(clamd_db_status "$socket"); then
+        log "ClamAV signature database is stale (${db_info:-unavailable}); running freshclam to update"
+        freshclam_rc=0
+        clamav_update_and_reload "$platform" "$socket" || freshclam_rc=$?
+        reload_wait=$CLAMD_WAIT
+        if [ "$freshclam_rc" -ne 0 ] && [ "$reload_wait" -gt 10 ]; then
+            reload_wait=10
+        fi
+        waited=0
+        while ! db_info=$(clamd_db_status "$socket"); do
+            if [ "$waited" -ge "$reload_wait" ]; then
+                die "ClamAV signature database is not within ${CLAMAV_MAX_DB_AGE_HOURS}h (${db_info:-unavailable}); check freshclam and network access"
+            fi
+            sleep 2
+            waited=$((waited + 2))
+        done
+    fi
+
     # The service reaches clamd through its socket, which a package may keep
     # to its own group.
     if [ -n "$user" ]; then
@@ -295,7 +497,7 @@ ensure_clamav() {
                 ;;
         esac
     fi
-    log "ClamAV ready: clamd on $socket"
+    log "ClamAV ready: clamd on $socket ($db_info)"
 }
 
 ensure_malcontent() {

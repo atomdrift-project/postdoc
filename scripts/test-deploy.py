@@ -676,6 +676,16 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(named("LLM=https://llm.example/v1", "SCANNERS=clamav"), ["LLM", "SCANNERS"])
         self.assertEqual(named(LLM_MODEL="m", HOPPER_REPLICA="https://ro.example"), ["HOPPER_REPLICA", "LLM_MODEL"])
 
+    def test_make_defaults_scanners_to_clamav(self):
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("SCANNERS", "MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-s", "-f", "Makefile", "-f", "-", "postdoc-test-scanners-default"],
+            input="postdoc-test-scanners-default:\n\t@printf '%s' '$(SCANNERS)'\n",
+            cwd=SCRIPTS.parent, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "clamav")
+
     def test_rollout_follows_the_default_past_a_saved_former_default(self):
         host = self.host()
         manifest = host.root / "serve.json"

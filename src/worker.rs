@@ -4279,7 +4279,7 @@ async fn run_job(
         provenance.as_deref(),
         &job.sha256,
         &label,
-        job.tier != "forced_rescan",
+        job.tier == "forced_rescan",
         &cancel,
     );
     let mut handle = {
@@ -4289,6 +4289,7 @@ async fn run_job(
         let phase = phase.clone();
         let label = Arc::clone(&label);
         let sha_short = Arc::clone(&sha_short);
+        let file_type_hint = job.file_type.clone();
         let fetched = job.fetched;
         tokio::task::spawn_blocking(move || {
             // Runs on a tokio blocking thread; cleave's `par_iter` fan-out
@@ -4357,8 +4358,8 @@ async fn run_job(
                 background: true,
                 ..scan::analysis::Analysis::new(&label, &resources, shared.slow_rule_ms)
             };
-            // The third-party scanners read the same bytes, after scan, so
-            // their opinions ride the upload and any LLM amendment of it.
+            // ClamAV runs in parallel with native analysis; any remaining
+            // scanners finish afterwards so all opinions ride the upload.
             let revision = baseline
                 .as_ref()
                 .map(|_| cleave::cache::traits_revision_fingerprint());
@@ -4372,7 +4373,6 @@ async fn run_job(
                            input: Input<'_>,
                            report: Option<cleave::diff::DiffInput>| {
                 let mut result = result?;
-                shared.scanners.run(&mut result, input);
                 let refresh = baseline.zip(revision).zip(report).and_then(
                     |((baseline, revision), report)| {
                         drift::observe(
@@ -4392,37 +4392,53 @@ async fn run_job(
             let result = match (payload, local.as_ref()) {
                 (Some(PrefetchData::Memory(data)), _) => {
                     let bytes = data.into_analysis();
-                    let result = classify_bytes(bytes.clone(), current);
-                    scanned(
-                        result,
-                        Input::Bytes {
-                            bytes: &bytes,
-                            name: &label,
-                        },
-                        report,
-                    )
+                    let input = Input::Bytes {
+                        bytes: &bytes,
+                        name: &label,
+                    };
+                    let result = shared.scanners.run_with(
+                        input,
+                        Some(&file_type_hint),
+                        Some(&cancel),
+                        || classify_bytes(bytes.clone(), current),
+                    );
+                    scanned(result, input, report)
                 }
                 (Some(PrefetchData::Spooled(spooled)), _) => match spooled.file {
                     SpoolFile::Named { path, _reservation } => {
-                        let result = classify_file(&path, current);
-                        scanned(result, Input::Path(&path), report)
+                        let input = Input::Path(&path);
+                        let result = shared.scanners.run_with(
+                            input,
+                            Some(&file_type_hint),
+                            Some(&cancel),
+                            || classify_file(&path, current),
+                        );
+                        scanned(result, input, report)
                     }
                     #[cfg(target_os = "linux")]
                     SpoolFile::Mapped(bytes) => {
-                        let result = classify_bytes(bytes.clone(), current);
-                        scanned(
-                            result,
-                            Input::Bytes {
-                                bytes: &bytes,
-                                name: &label,
-                            },
-                            report,
-                        )
+                        let input = Input::Bytes {
+                            bytes: &bytes,
+                            name: &label,
+                        };
+                        let result = shared.scanners.run_with(
+                            input,
+                            Some(&file_type_hint),
+                            Some(&cancel),
+                            || classify_bytes(bytes.clone(), current),
+                        );
+                        scanned(result, input, report)
                     }
                 },
                 (_, Some(path)) => {
-                    let result = classify_file(path, current);
-                    scanned(result, Input::Path(path), report)
+                    let input = Input::Path(path);
+                    let result = shared.scanners.run_with(
+                        input,
+                        Some(&file_type_hint),
+                        Some(&cancel),
+                        || classify_file(path, current),
+                    );
+                    scanned(result, input, report)
                 }
                 (None | Some(PrefetchData::Local), None) => Err(anyhow::anyhow!(
                     "no downloaded bytes and no local path for {label}"
@@ -5509,7 +5525,8 @@ impl Hopper {
                     // as their own samples. Best-effort, and never fails the
                     // result that preceded it.
                     if let Some((deps, version, analyzed_at)) = deps {
-                        self.sync_dependencies(version, analyzed_at, deps).await;
+                        self.sync_dependencies(self.worker.clone(), version, analyzed_at, deps)
+                            .await;
                     }
                     return;
                 }
@@ -5549,12 +5566,12 @@ impl Hopper {
     /// computed. Best-effort: failures are logged inside the sync.
     async fn sync_dependencies(
         &self,
+        worker: String,
         version: String,
         analyzed_at: String,
         deps: Vec<scan::engine::DepResult>,
     ) {
         let base = self.base.to_string();
-        let worker = self.worker.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let Some(client) = dependency_http() else {
                 return;

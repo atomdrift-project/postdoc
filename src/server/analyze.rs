@@ -526,24 +526,34 @@ fn classify_upload(
     // otherwise they go as soon as cleave is done with them.
     let kept = (hopper.is_some() || !scanners.is_empty()).then(|| bytes.clone());
     let phase = template.phase;
-    let mut result = scan::analysis::classify_bytes(
-        bytes,
-        Analysis {
-            label: filename,
-            ..template
-        },
-    )?;
-    if let Some(bytes) = &kept {
-        timed(phase, "scanners", || {
-            scanners.run(
-                &mut result,
-                Input::Bytes {
+    let cancel = template.cancellation.map(AsRef::as_ref);
+    let result = if let Some(kept_bytes) = &kept {
+        scanners.run_with(
+            Input::Bytes {
+                bytes: kept_bytes,
+                name: filename,
+            },
+            None,
+            cancel,
+            || {
+                scan::analysis::classify_bytes(
                     bytes,
-                    name: filename,
-                },
-            );
-        });
-    }
+                    Analysis {
+                        label: filename,
+                        ..template
+                    },
+                )
+            },
+        )?
+    } else {
+        scan::analysis::classify_bytes(
+            bytes,
+            Analysis {
+                label: filename,
+                ..template
+            },
+        )?
+    };
     if let (Some((uploader, origin)), Some(bytes)) = (hopper, kept)
         && let Some(artifact) = upload_artifact(filename, &result.sha256, bytes.len(), source_url)
         && let Err(error) = timed(phase, "hopper:offer", || {
@@ -922,26 +932,28 @@ fn classify_artifact(
         registry,
     } = artifact;
     let phase = template.phase;
+    let cancel = template.cancellation.map(AsRef::as_ref);
     let bytes = bytes::Bytes::from(bytes);
-    let mut result = scan::analysis::classify_bytes(
-        bytes.clone(),
-        Analysis {
-            label: name,
-            root_registry: registry,
-            ..template
-        },
-    )?;
     // Not on the registry fallback: that is the registry's document, not the
     // artifact, and its verdict is redirected or suppressed.
-    timed(phase, "scanners", || {
-        scanners.run(
-            &mut result,
-            Input::Bytes {
-                bytes: &bytes,
-                name,
-            },
-        );
-    });
+    let result = scanners.run_with(
+        Input::Bytes {
+            bytes: &bytes,
+            name,
+        },
+        None,
+        cancel,
+        || {
+            scan::analysis::classify_bytes(
+                bytes.clone(),
+                Analysis {
+                    label: name,
+                    root_registry: registry,
+                    ..template
+                },
+            )
+        },
+    )?;
 
     // Offer the artifact — bytes, registry record, and fetch provenance —
     // before its verdict, exactly as the CLI (`scan purl --hopper`) and the
@@ -982,6 +994,7 @@ fn classify_url(
     use fletch::RefLocator;
 
     let phase = template.phase;
+    let cancel = template.cancellation.map(AsRef::as_ref);
     if let Some(p) = phase {
         p.set("url:payload");
     }
@@ -990,22 +1003,23 @@ fn classify_url(
     // fetch failure has to be recognized by.
     let (bytes, name, rec) = scan::fetch::fetch_one(RefLocator::Url(url.to_owned()), false)?;
     let bytes = bytes::Bytes::from(bytes);
-    let mut result = scan::analysis::classify_bytes(
-        bytes.clone(),
-        Analysis {
-            label: &name,
-            ..template
+    let result = scanners.run_with(
+        Input::Bytes {
+            bytes: &bytes,
+            name: &name,
+        },
+        None,
+        cancel,
+        || {
+            scan::analysis::classify_bytes(
+                bytes.clone(),
+                Analysis {
+                    label: &name,
+                    ..template
+                },
+            )
         },
     )?;
-    timed(phase, "scanners", || {
-        scanners.run(
-            &mut result,
-            Input::Bytes {
-                bytes: &bytes,
-                name: &name,
-            },
-        );
-    });
     // See `classify_purl` on why this waits for the verdict.
     if let Some((uploader, origin)) = hopper {
         timed(phase, "hopper:offer", || {
