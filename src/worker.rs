@@ -1073,6 +1073,7 @@ impl Rules {
             // offline resources.
             fetch: self.fetch,
             zip_passwords: self.zip_passwords.clone(),
+            drift: scan::DriftMode::Off,
         }))
     }
 }

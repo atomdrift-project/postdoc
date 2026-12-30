@@ -662,6 +662,7 @@ fn compare(
         verdict: None,
         members: Default::default(),
         upload: None,
+        drift: None,
     };
     if let Some(renewal) = refresh {
         dep.verdict = renewal.upload.as_ref().and_then(|doc| doc.verdict());
