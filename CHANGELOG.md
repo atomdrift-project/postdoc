@@ -2,6 +2,23 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.6.1 (2026-12-29)
+
+### Features
+
+- ClamAV now scans covered members inside archives and source packages instead of whole archives, recording `member` on hits.
+- Drift lookups now retry transient registry errors, skip unsupported ecosystems, and fall back to Hopper's `predecessor=1` for yanked packages.
+
+### Fixes
+
+- Deploys now set `SCAN_SPOOL_ROOT` to local disk instead of letting spooled inputs fill a RAM-backed tmpfs.
+- ClamAV deploys now fix 1.5 `clamd` directives, Debian database startup, RHEL socket permissions, and Windows freshness checks.
+
+### Optimizations
+
+- Drift workers cap upstream fetches, release CPU holds during slow downloads, and fall back to serial analysis under load.
+- ClamAV skips source-only archives, streams and deduplicates covered members in memory, and stops on the first `hostile` hit.
+
 ## 1.6.0 (2026-12-28)
 
 ### Features
