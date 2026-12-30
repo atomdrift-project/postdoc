@@ -147,8 +147,10 @@ pub(super) fn start(
         let resolved = match predecessor_with_retry(&purl, &label, &cancel).await {
             Ok(resolved) => resolved,
             Err(upstream_err) => {
-                // Upstream registry timed out or is unreachable: ask Hopper for
-                // the latest prior release it already holds over the LAN.
+                // Upstream registry timed out, is unreachable, or no longer
+                // lists the package (e.g. a taken-down malicious package): ask
+                // Hopper for the latest prior release it already holds over
+                // the LAN.
                 let fallback_name = purl
                     .qualifier("file_name")
                     .or_else(|| (purl.typ() == "pypi").then_some(label.as_str()));
@@ -194,6 +196,9 @@ pub(super) fn start(
                         .await;
                         return Ok(Some(baseline));
                     }
+                }
+                if is_no_release(&upstream_err) {
+                    return Ok(None);
                 }
                 return Err(upstream_err);
             }
@@ -856,15 +861,24 @@ async fn predecessor_with_retry(
     }
 }
 
+fn is_no_release(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ResolveError>(),
+        Some(ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease))
+    )
+}
+
+fn is_unsupported_registry(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ResolveError>(),
+        Some(ResolveError::Unresolved(fletch::fetch::Unresolved::Unsupported))
+    )
+}
+
 /// Whether an upstream registry/fetch error looks transient (timeout, reset,
 /// 5xx, rate limit) and is worth a short retry.
 fn is_transient_registry_error(error: &anyhow::Error) -> bool {
-    if matches!(
-        error.downcast_ref::<ResolveError>(),
-        Some(ResolveError::Unresolved(
-            fletch::fetch::Unresolved::Unsupported | fletch::fetch::Unresolved::NoRelease
-        ))
-    ) {
+    if is_unsupported_registry(error) || is_no_release(error) {
         return false;
     }
     let text = format!("{error:#}").to_ascii_lowercase();
@@ -912,16 +926,7 @@ fn predecessor(purl: &Purl, name: &str) -> Result<Option<Previous>> {
     };
     let previous = match scan::fetch::previous_version(&purl.to_string()) {
         Ok(previous) => previous,
-        Err(error)
-            if matches!(
-                error.downcast_ref::<ResolveError>(),
-                Some(ResolveError::Unresolved(
-                    fletch::fetch::Unresolved::Unsupported | fletch::fetch::Unresolved::NoRelease
-                ))
-            ) =>
-        {
-            return Ok(None);
-        }
+        Err(error) if is_unsupported_registry(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     let Some(previous) = previous else {
@@ -1195,6 +1200,26 @@ mod tests {
         assert!(!is_transient_registry_error(&anyhow::Error::new(
             ResolveError::Unresolved(fletch::fetch::Unresolved::Unsupported)
         )));
+    }
+
+    #[test]
+    fn no_release_is_distinguished_from_unsupported_for_hopper_fallback() {
+        let no_release =
+            anyhow::Error::new(ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease));
+        let unsupported = anyhow::Error::new(ResolveError::Unresolved(
+            fletch::fetch::Unresolved::Unsupported,
+        ));
+        let timeout = anyhow::anyhow!("registry read failed: timed out");
+
+        assert!(is_no_release(&no_release));
+        assert!(!is_unsupported_registry(&no_release));
+        assert!(!is_transient_registry_error(&no_release));
+
+        assert!(is_unsupported_registry(&unsupported));
+        assert!(!is_no_release(&unsupported));
+
+        assert!(!is_no_release(&timeout));
+        assert!(!is_unsupported_registry(&timeout));
     }
 
     #[test]

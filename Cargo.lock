@@ -858,8 +858,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleave"
-version = "3.7.1"
-source = "git+https://github.com/atomdrift-project/cleave.git#1870771a963caf52ddec14587959a04c36e260ad"
+version = "3.8.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -940,7 +939,6 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1870771a963caf52ddec14587959a04c36e260ad"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1794,7 +1792,6 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.6.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#0f55b99ac82e0bb6a439a933b667df84fa7bf7b5"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -2956,7 +2953,6 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1870771a963caf52ddec14587959a04c36e260ad"
 
 [[package]]
 name = "lzxd"
@@ -4890,7 +4886,6 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.2.2"
-source = "git+https://github.com/atomdrift-project/stng.git#314c99ad66acc2faef2fc5f42ea8b5c7010fa03f"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -4997,7 +4992,6 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1870771a963caf52ddec14587959a04c36e260ad"
 
 [[package]]
 name = "tap"
@@ -5503,7 +5497,6 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#0f55b99ac82e0bb6a439a933b667df84fa7bf7b5"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6698,7 +6691,6 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1870771a963caf52ddec14587959a04c36e260ad"
 
 [[package]]
 name = "yara-x"
