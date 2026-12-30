@@ -95,11 +95,17 @@ impl Hardware {
         // Fremont, 36 POSTs at 1/4 clients (2026-12-19): nearest-rank p95
         // was 2.98/10.28 s at 10 threads and 4 slots. On a 12-core host
         // running 18 real-world PURLs (2026-12-30), 12 slots oversubscribed
-        // private rayon pools ~3x (P50 6.77 s, wall 40.85 s), while 4 slots
-        // (~3 physical cores per request) cut P50 to 2.64 s and improved
-        // throughput (wall 36.44 s). Give each interactive slot ~3 physical
-        // cores (minimum 4 up to core count), bounded by memory budget.
-        let cpu_slots = self.cores.div_ceil(3).max(4).min(self.cores);
+        // private rayon pools ~3x (P50 6.77 s, wall 40.85 s), 4 slots (~3
+        // physical cores/slot) gave P50 2.16 s, and 3 slots (4 physical
+        // cores/slot) cut P50 to ~1.7 s with ~8% less total CPU and lower
+        // peak RSS while keeping all cores saturated. Keep 4 slots on <12-core
+        // hosts (Mac mini / Fremont) and allocate ~4 physical cores per
+        // interactive slot on 12+ core hosts, bounded by memory budget.
+        let cpu_slots = if self.cores >= 12 {
+            self.cores / 4
+        } else {
+            4.min(self.cores)
+        };
         NonZeroUsize::new(cpu_slots.min(self.budget_gib.saturating_sub(1)))
             .unwrap_or(NonZeroUsize::MIN)
     }
@@ -226,7 +232,7 @@ mod tests {
         let host = Hardware::new(Some(16), Some(32), 32 * GIB, Some(0));
         assert_eq!(host.analysis_defaults(true), host.analysis_defaults(false));
         assert_eq!(host.worker_slots().get(), 48);
-        assert_eq!(host.server_slots().get(), 6);
+        assert_eq!(host.server_slots().get(), 4);
         assert_eq!(host.worker_claim_limit(), None);
         #[cfg(target_arch = "x86_64")]
         assert_eq!(host.rayon_threads(), 24);

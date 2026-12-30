@@ -577,13 +577,18 @@ impl RequestGuard {
             }
             let result = work();
             // The regex caches hold what earlier requests compiled, a
-            // gigabyte and more after a few script-heavy packages. They go
-            // when this was the last analysis running, so the next upload
-            // starts without them, and now and then on a server that is
-            // never idle. Compiling again what a request needs is cheap:
-            // five packages took 60.4 s between them with the caches
-            // cleared after every one, 60.3 s without.
-            if id.is_multiple_of(100) || state.in_flight.len() <= 1 {
+            // gigabyte and more after a few script-heavy packages. Clear them
+            // periodically, or when idle and resident memory has grown past
+            // half the configured ceiling (so small warmup requests and brief
+            // single-request dips do not discard warm compiled regexes/DFAs).
+            let rss_high = cleave::memory_tracker::current_rss().is_some_and(|rss| {
+                let threshold = state
+                    .config
+                    .max_rss_bytes
+                    .map_or(4 << 30, |limit| limit.get() / 2);
+                rss >= threshold
+            });
+            if id.is_multiple_of(100) || (state.in_flight.len() <= 1 && rss_high) {
                 cleave::clear_all_thread_caches();
                 let reclaimed_mb = cleave::memory_tracker::purge_jemalloc()
                     .map(|purge| purge.reclaimed / (1024 * 1024));
@@ -1466,6 +1471,46 @@ async fn load_resources(state: Arc<AppState>) {
         let t = Instant::now();
         tracing::info!(queue_ms, "loading ONNX model and feature spec");
         let model = Model::load(&model_dir, thresholds, level)?;
+        // Pre-build the common package/archive/member specialist routes before
+        // reporting ready so early requests never stall on cold ONNX loads.
+        // Runs in parallel with YARA/regex warmup (which dominates startup).
+        const SERVER_WARM_TYPES: &[&str] = &[
+            "go_module",
+            "go",
+            "crate",
+            "rust",
+            "npm",
+            "javascript",
+            "package.json",
+            "whl",
+            "python_sdist",
+            "python",
+            "pyproject.toml",
+            "pkg_info",
+            "zip",
+            "tar",
+            "json",
+            "yaml",
+            "markdown",
+            "text",
+            "html",
+            "xml",
+            "svg",
+            "shell",
+            "c",
+            "makefile",
+            "github_actions",
+            "batch",
+            "powershell",
+            "png",
+            "jpeg",
+            "gif",
+            "pdf",
+            "elf",
+            "pe",
+            "macho",
+        ];
+        model.warm(SERVER_WARM_TYPES.iter().copied());
         tracing::info!(
             queue_ms,
             work_ms = t.elapsed().as_millis(),
