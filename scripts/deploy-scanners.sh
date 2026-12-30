@@ -516,13 +516,18 @@ ensure_clamav() {
     # The service reaches clamd through its socket, which a package may keep
     # to its own group (and on RHEL-family hosts /run/clamd.scan is 0710
     # clamscan:virusgroup while the socket itself is owned by clamscan:clamscan).
+    # Never grant privileged system groups (or macOS's staff/admin groups, which
+    # own Homebrew's 0755/0666 socket path) to the unprivileged service user.
     if [ -n "$user" ]; then
         seen_groups=""
         for path in "$socket" "$(dirname "$socket")"; do
             group=$($SUDO stat -c %G "$path" 2>/dev/null || $SUDO stat -f %Sg "$path" 2>/dev/null || true)
             case "$group" in
-                root|wheel|"") continue ;;
+                root|wheel|admin|sudo|"") continue ;;
             esac
+            if [ "$platform" = Darwin ] && [ "$group" = staff ]; then
+                continue
+            fi
             case " $seen_groups " in
                 *" $group "*) continue ;;
             esac
@@ -533,6 +538,9 @@ ensure_clamav() {
                 if [ "$platform" = FreeBSD ]; then
                     $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
                         pw groupmod "$group" -m "$user" || die "could not add $user to $group for $path"
+                elif [ "$platform" = Darwin ]; then
+                    sudo env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
+                        dseditgroup -o edit -a "$user" -t user "$group" || die "could not add $user to $group for $path"
                 else
                     $SUDO env PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" \
                         usermod -a -G "$group" "$user" || die "could not add $user to $group for $path"

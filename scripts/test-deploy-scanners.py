@@ -171,6 +171,8 @@ elif command == "service":
         sys.exit(1)
 elif command == "id":
     print("nobody")
+elif command == "stat":
+    print(os.environ["STAT_GROUP"])
 elif command.startswith("python3") and args[:1] == ["-c"] and "version_info" in args[1]:
     print(command[len("python"):] if "." in command else os.environ.get("PYTHON_VERSION", "3.12"))
 elif command.startswith("python3") and args[:2] == ["-m", "venv"]:
@@ -189,23 +191,37 @@ elif command == "python3-pip":
 '''
 
 COMMANDS = ("sudo", "apt-get", "pkg", "brew", "systemctl", "freshclam", "usermod", "id",
-            "python3", "python3-pip", "sysrc", "service", "pw", "launchctl", "install")
+            "python3", "python3-pip", "sysrc", "service", "pw", "launchctl", "install",
+            "dseditgroup")
 
 
 class ScannerInstallTests(unittest.TestCase):
     def exercise(self, platform="Linux", scanners="clamav,malcontent,guarddog", manager="apt-get",
                  units=(), tools=(), user="postdoc", clamd_conf=None, freshclam_conf=None,
                  python="3.12", silent=False, db_age_hours=1, freshclam_fail=False,
-                 freshclam_no_update=False, freshclam_no_main=False):
+                 freshclam_no_update=False, freshclam_no_main=False, stat_group=None):
         with tempfile.TemporaryDirectory(prefix="postdoc-scanners-test-") as tmp:
             root = Path(tmp)
             for directory in ("commands", "tools", "etc", "db", "prefix", "scripts"):
                 (root / directory).mkdir()
-            mock = MOCK.replace("{python}", sys.executable).replace("{mocked}", repr(set(COMMANDS) - {"sudo"}))
+            mocked = set(COMMANDS) - {"sudo"}
+            if stat_group is not None:
+                mocked.add("stat")
+            mock = MOCK.replace("{python}", sys.executable).replace("{mocked}", repr(mocked))
             for name in COMMANDS:
                 if name in ("apt-get", "pkg", "brew") and name != manager:
                     continue
+                if name == "usermod" and platform != "Linux":
+                    continue
+                if name == "pw" and platform != "FreeBSD":
+                    continue
+                if name == "dseditgroup" and platform != "Darwin":
+                    continue
                 path = root / "commands" / name
+                path.write_text(mock)
+                path.chmod(0o755)
+            if stat_group is not None:
+                path = root / "commands" / "stat"
                 path.write_text(mock)
                 path.chmod(0o755)
             for name in tools:
@@ -252,6 +268,7 @@ class ScannerInstallTests(unittest.TestCase):
                 "HOME": str(root),
                 "PYTHON_VERSION": python,
                 "CLAMD_SILENT": "silent" if silent else "",
+                "STAT_GROUP": stat_group or "",
             }
             command = '''
 set -eu
@@ -262,7 +279,7 @@ DEPLOY_DIR="$1"
 DEPLOY_TMP="$2"
 SERVICE_PATH="$3"
 . "$DEPLOY_DIR/deploy-scanners.sh"
-if [ "$4" = Darwin ]; then SCANNER_PREFIX="$(brew --prefix)"; fi
+if [ "$4" = Darwin ]; then SUDO=""; SCANNER_PREFIX="$(brew --prefix)"; fi
 ensure_scanners "$4" "$5"
 echo "changed=${DEPLOY_CHANGED:-0}"
 '''
@@ -426,6 +443,37 @@ echo "changed=${DEPLOY_CHANGED:-0}"
         self.assertIn("ClamAV ready", result.stdout)
         launchctl = [args for command, args in calls if command == "launchctl"]
         self.assertTrue(any(args[:1] == ["bootstrap"] for args in launchctl), launchctl)
+        self.assertFalse(any(command == "usermod" for command, _ in calls), calls)
+
+    def test_macos_clamav_never_adds_service_user_to_admin_or_staff(self):
+        for group in ("admin", "staff", "wheel", "root"):
+            with self.subTest(group=group):
+                result, calls, _, _, _ = self.exercise(
+                    platform="Darwin", scanners="clamav", manager="brew",
+                    user="_postdoc", stat_group=group)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(any(command in ("usermod", "dseditgroup") for command, _ in calls), calls)
+                self.assertIn("changed=0", result.stdout)
+
+    def test_macos_clamav_uses_dseditgroup_for_dedicated_socket_group(self):
+        result, calls, _, _, _ = self.exercise(
+            platform="Darwin", scanners="clamav", manager="brew",
+            user="_postdoc", stat_group="_clamav")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = [args for command, args in calls if command == "dseditgroup"]
+        self.assertEqual(added, [["-o", "edit", "-a", "_postdoc", "-t", "user", "_clamav"]], calls)
+        self.assertFalse(any(command == "usermod" for command, _ in calls), calls)
+        self.assertIn("changed=1", result.stdout)
+
+    def test_privileged_socket_groups_are_never_granted_on_linux(self):
+        for group in ("root", "wheel", "admin", "sudo"):
+            with self.subTest(group=group):
+                result, calls, _, _, _ = self.exercise(
+                    scanners="clamav", units=("clamav-freshclam.service", "clamav-daemon.service"),
+                    stat_group=group)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(any(command == "usermod" for command, _ in calls), calls)
+                self.assertIn("changed=0", result.stdout)
 
     def test_clamd_waits_for_both_daily_and_main_databases(self):
         # freshclam downloads daily before main; Debian's clamav-daemon.service

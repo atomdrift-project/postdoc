@@ -123,8 +123,13 @@ refuse_symlinks
 $SUDO install -d -m0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_HOME/.tok" "$STATE_HOME/tmp" "$STATE_HOME/Library"
 
 # The scanners postdoc checks at startup, installed and running before it is.
-# Homebrew refuses root, so they install as the deploying user.
-(SUDO=""; SCANNER_PREFIX=${BREW_PREFIX:-/usr/local}; ensure_scanners Darwin "$SERVICE_USER")
+# Homebrew refuses root, so they install as the deploying user; keep out of a
+# subshell so DEPLOY_CHANGED propagates if scanner setup updates group membership.
+saved_sudo=$SUDO
+SUDO=""
+SCANNER_PREFIX=${BREW_PREFIX:-/usr/local}
+ensure_scanners Darwin "$SERVICE_USER"
+SUDO=$saved_sudo
 install_credentials
 install_binary
 
