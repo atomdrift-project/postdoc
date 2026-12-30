@@ -328,6 +328,212 @@ impl Corpus {
         Err(last)
     }
 
+    /// Stream immutable sample bytes from Hopper into a `drift-` temp file,
+    /// verifying `sha` and `max_bytes` without buffering the whole artifact in
+    /// RAM. Returns `(file, bytes_written)`.
+    pub(crate) async fn sample_to_file(
+        &self,
+        sha: &str,
+        name: &str,
+        max_bytes: u64,
+    ) -> anyhow::Result<(tempfile::TempPath, u64)> {
+        use sha2::Digest as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        anyhow::ensure!(
+            burton::parse_sha256_hex(sha).is_some(),
+            "invalid baseline digest"
+        );
+        let suffix = std::path::Path::new(name)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("baseline");
+        let path = format!("/v1/files/{sha}");
+        let mut last = "Hopper did not serve the baseline sample".to_string();
+        for base in self.order_at(Instant::now()) {
+            let mut request = self
+                .client
+                .get(format!("{base}{path}"))
+                .timeout(Duration::from_secs(5 * 60));
+            if let Some(token) = scan::hopper::token() {
+                request = request.bearer_auth(token);
+            }
+            let mut response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    last = format!("Hopper baseline sample request failed: {error}");
+                    self.note_at(base, false, Instant::now());
+                    continue;
+                }
+            };
+            if !response.status().is_success() {
+                last = format!("Hopper baseline sample returned {}", response.status());
+                if response.status().is_server_error() {
+                    self.note_at(base, false, Instant::now());
+                }
+                continue;
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > max_bytes)
+            {
+                anyhow::bail!("Hopper baseline sample exceeds the {max_bytes} byte limit");
+            }
+            let named = tempfile::Builder::new()
+                .prefix("drift-")
+                .suffix(suffix)
+                .tempfile()?;
+            let (std_file, temp_path) = named.into_parts();
+            let mut file = tokio::fs::File::from_std(std_file);
+            let mut digest = sha2::Sha256::new();
+            let mut written = 0_u64;
+            let mut complete = false;
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        written = written.saturating_add(chunk.len() as u64);
+                        if written > max_bytes {
+                            anyhow::bail!(
+                                "Hopper baseline sample exceeds the {max_bytes} byte limit"
+                            );
+                        }
+                        digest.update(&chunk);
+                        if let Err(error) = file.write_all(&chunk).await {
+                            last = format!("writing baseline temp file failed: {error}");
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        complete = true;
+                        break;
+                    }
+                    Err(error) => {
+                        last = format!("Hopper baseline download failed: {error}");
+                        break;
+                    }
+                }
+            }
+            if complete && written > 0 {
+                file.flush().await?;
+                drop(file);
+                let actual = crate::worker::hex(&digest.finalize());
+                if actual.eq_ignore_ascii_case(sha) {
+                    self.note_at(base, true, Instant::now());
+                    return Ok((temp_path, written));
+                }
+                last = format!("Hopper baseline digest mismatch: got {actual}, expected {sha}");
+            }
+        }
+        anyhow::bail!("{last}")
+    }
+
+    /// Ask Hopper for the latest prior release it holds for `purl` (used when
+    /// upstream registry metadata is unavailable or removed).
+    pub(crate) async fn drift_predecessor(
+        &self,
+        purl: &str,
+        file_name: Option<&str>,
+    ) -> anyhow::Result<Option<crate::drift::BaselineArtifact>> {
+        let mut query = vec![("purl", purl), ("predecessor", "1")];
+        if let Some(name) = file_name.filter(|name| !name.is_empty()) {
+            query.push(("file_name", name));
+        }
+        let mut last_error = None;
+        for base in self.order_at(Instant::now()) {
+            let mut request = self
+                .client
+                .get(format!("{base}/v1/lookup"))
+                .query(&query)
+                .timeout(Duration::from_secs(3));
+            if let Some(token) = scan::hopper::token() {
+                request = request.bearer_auth(token);
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    self.note_at(base, false, Instant::now());
+                    last_error = Some(anyhow::Error::from(error));
+                    continue;
+                }
+            };
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::BAD_REQUEST
+            ) {
+                self.note_at(base, true, Instant::now());
+                return Ok(None);
+            }
+            if response.status().is_server_error() {
+                self.note_at(base, false, Instant::now());
+                last_error = Some(anyhow::anyhow!("Hopper returned {}", response.status()));
+                continue;
+            }
+            let body = crate::worker::read_capped(response.error_for_status()?, 4096).await?;
+            self.note_at(base, true, Instant::now());
+            return crate::drift::parse_predecessor_artifact(&body);
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Hopper predecessor lookup unavailable")))
+    }
+
+    /// Look up Hopper's stamp for a baseline artifact by SHA-256 digest.
+    pub(crate) async fn drift_artifact_by_digest(
+        &self,
+        sha: &str,
+    ) -> anyhow::Result<crate::drift::BaselineArtifact> {
+        anyhow::ensure!(
+            burton::parse_sha256_hex(sha).is_some(),
+            "invalid baseline digest"
+        );
+        let mut stamp = self.drift_artifact(&[("sha256", sha)]).await?;
+        if stamp.sha256.is_empty() {
+            stamp.sha256 = sha.to_owned();
+        }
+        anyhow::ensure!(stamp.sha256 == sha, "baseline stamp digest changed");
+        Ok(stamp)
+    }
+
+    /// Look up Hopper's stamp (`?artifact=1`) for a baseline artifact.
+    pub(crate) async fn drift_artifact(
+        &self,
+        query: &[(&str, &str)],
+    ) -> anyhow::Result<crate::drift::BaselineArtifact> {
+        let mut last_error = None;
+        for base in self.order_at(Instant::now()) {
+            let mut request = self
+                .client
+                .get(format!("{base}/v1/lookup"))
+                .query(query)
+                .query(&[("artifact", "1")])
+                .timeout(Duration::from_secs(3));
+            if let Some(token) = scan::hopper::token() {
+                request = request.bearer_auth(token);
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    self.note_at(base, false, Instant::now());
+                    last_error = Some(anyhow::Error::from(error));
+                    continue;
+                }
+            };
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                let body = crate::worker::read_capped(response, 4096).await?;
+                crate::drift::ensure_unknown_artifact_404(&body)?;
+                self.note_at(base, true, Instant::now());
+                return Ok(crate::drift::BaselineArtifact::default());
+            }
+            if response.status().is_server_error() {
+                self.note_at(base, false, Instant::now());
+                last_error = Some(anyhow::anyhow!("Hopper returned {}", response.status()));
+                continue;
+            }
+            let body = crate::worker::read_capped(response.error_for_status()?, 4096).await?;
+            self.note_at(base, true, Instant::now());
+            return Ok(serde_json::from_slice(&body)?);
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Hopper artifact lookup unavailable")))
+    }
+
     /// The full result hopper holds for `sha`: the version 8 body a scan of
     /// those bytes uploads. `None` when it holds none, or could not say: the
     /// caller has the decision either way, so this is logged, never an outage.

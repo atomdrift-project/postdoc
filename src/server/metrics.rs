@@ -261,11 +261,24 @@ fn collect(state: &AppState) -> Vec<Family> {
         ));
     }
 
+    let mut drift_outcomes = Family::new(
+        "postdoc.drift.comparisons",
+        "",
+        Kind::Counter,
+        "Release-drift comparisons handled by the server, by outcome: inline, background, amended, shed, or unavailable.",
+    );
+    for (outcome, n) in state.drift.snapshot() {
+        drift_outcomes
+            .points
+            .push((vec![("outcome", outcome.to_owned())], Point::Int(n)));
+    }
+
     let mut families = vec![
         analyses,
         appeals,
         phases,
         prechecked,
+        drift_outcomes,
         Family {
             points: vec![(
                 Vec::new(),

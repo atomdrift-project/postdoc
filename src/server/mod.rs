@@ -27,6 +27,7 @@ mod appeal;
 mod body;
 mod corpus;
 mod diag;
+mod drift;
 mod error;
 mod flight;
 mod handlers;
@@ -965,6 +966,8 @@ struct AppState {
     /// The corpus behind this worker's index. `None` when no hopper is
     /// configured, which leaves a lookup answering from local knowledge alone.
     corpus: Option<Arc<corpus::Corpus>>,
+    /// Release-drift concurrency gates and outcome counters.
+    drift: drift::ServerDrift,
 }
 
 /// A poisoned lock means a panic happened while it was held. Everything kept
@@ -1411,6 +1414,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
         repairs: Arc::new(Semaphore::new(MAX_REPAIRS)),
         uploader,
         corpus,
+        drift: drift::ServerDrift::new(max_concurrent),
         config,
     });
 

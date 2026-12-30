@@ -3,38 +3,28 @@
 use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use fletch::RefLocator;
-use fletch::fetch::{ArtifactCandidate, ArtifactMatrix, ResolveError};
 use fletch::purl::Purl;
 use scan::analysis::{Analysis, ModelResources, analyze_file, classify_analyzed_file};
 use scan::drift::{Change, Side};
 use scan::engine::{DepResult, ScanResult};
 use scan::fetch::FetchPolicy;
 
+use crate::drift::{
+    BASELINE_PREFIX, BaselineArtifact, HOLD_WAIT, Previous, REGISTRY_RETRY_DELAYS,
+    acquire_fetch_permit, cancelled, check_cancelled, eligible_purl, ensure_unknown_artifact_404,
+    is_no_release, is_transient_registry_error, parse_predecessor_artifact, predecessor_with_retry,
+    retry_delay, sleep_unless_cancelled,
+};
+
 use super::{
     CpuHold, Hopper, Input, Post, SpoolFile, SpoolReservation, SpoolState, Verdict, WorkerShared,
     read_capped,
 };
-
-const BASELINE_MAX_AGE: u64 = 48 * 60 * 60;
-
-// Hold the primary job's CPU lease across a short grace window if baseline
-// preparation is about to finish, avoiding a permit release and re-acquire.
-// Longer waits (slow upstream downloads or an in-flight parallel baseline
-// analysis) release the hold so other jobs can use the CPU lane.
-const HOLD_WAIT: Duration = Duration::from_millis(250);
-
-// Bounded retries for transient upstream registry or download failures.
-const REGISTRY_RETRY_DELAYS: [Duration; 2] =
-    [Duration::from_millis(300), Duration::from_millis(900)];
-
-// Scan prefixes the worker name with "scan+" in the upload sidecar.
-// Preserve that convention so Hopper also recognizes a fetched dependency.
-const BASELINE_PREFIX: &str = "drift-baseline+";
 
 fn comparison_target(provenance: &[u8], sha256: &str, forced_rescan: bool) -> Option<Purl> {
     #[derive(serde::Deserialize)]
@@ -47,7 +37,7 @@ fn comparison_target(provenance: &[u8], sha256: &str, forced_rescan: bool) -> Op
     }
 
     let purl = scan::provenance::artifact_purl(provenance, sha256)?;
-    if purl.version().is_none() || purl.qualifier("download_url").is_some() {
+    if !eligible_purl(&purl) {
         return None;
     }
     // A user-requested rescan makes these bytes the target in their own right.
@@ -63,39 +53,6 @@ fn comparison_target(provenance: &[u8], sha256: &str, forced_rescan: bool) -> Op
             .is_some_and(|name| name.starts_with(BASELINE_PREFIX))
     });
     (!baseline).then_some(purl)
-}
-
-#[derive(Default, serde::Deserialize)]
-struct BaselineArtifact {
-    sha256: String,
-    #[serde(default)]
-    purl: String,
-    #[serde(default)]
-    file_name: String,
-    size: u64,
-    traits_version: Option<String>,
-    analyzed_at: Option<String>,
-    held: bool,
-    has_result: bool,
-}
-
-impl BaselineArtifact {
-    fn needs_refresh(&self, ruleset: &str, now: u64) -> bool {
-        !self.reusable(ruleset, now)
-    }
-
-    fn reusable(&self, ruleset: &str, now: u64) -> bool {
-        self.has_result
-            && (self.traits_version.as_deref() == Some(ruleset)
-                || self
-                    .analyzed_at
-                    .as_deref()
-                    .and_then(scan::corpus_precheck::parse_rfc3339_epoch)
-                    .is_some_and(|at| {
-                        now.checked_sub(at)
-                            .is_some_and(|age| age <= BASELINE_MAX_AGE)
-                    }))
-    }
 }
 
 struct Baseline {
@@ -321,16 +278,6 @@ pub(super) fn start(
             maybe_analyze_parallel(&shared, &resources, &baseline, follow, revision, &cancel).await;
         Ok(Some(baseline))
     })))
-}
-
-async fn acquire_fetch_permit(
-    gate: &Arc<tokio::sync::Semaphore>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    tokio::select! {
-        permit = Arc::clone(gate).acquire_owned() => permit.context("drift fetch gate closed"),
-        () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
-    }
 }
 
 async fn maybe_analyze_parallel(
@@ -781,11 +728,7 @@ impl Hopper {
             return Ok(None);
         }
         let body = read_capped(response.error_for_status()?, 4096).await?;
-        let artifact: BaselineArtifact = serde_json::from_slice(&body)?;
-        if super::sha256_from_hex(&artifact.sha256).is_none() {
-            return Ok(None);
-        }
-        Ok(Some(artifact))
+        parse_predecessor_artifact(&body)
     }
 
     async fn drift_artifact_by_digest(&self, sha: &str) -> Result<BaselineArtifact> {
@@ -811,215 +754,12 @@ impl Hopper {
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             let body = read_capped(response, 4096).await?;
-            let error: serde_json::Value = serde_json::from_slice(&body)?;
-            anyhow::ensure!(
-                error["error"]["code"] == "unknown_artifact",
-                "scan stamp endpoint unavailable"
-            );
+            ensure_unknown_artifact_404(&body)?;
             return Ok(BaselineArtifact::default());
         }
         let body = read_capped(response.error_for_status()?, 4096).await?;
         Ok(serde_json::from_slice(&body)?)
     }
-}
-
-struct Previous {
-    locator: String,
-    candidate: Option<ArtifactCandidate>,
-    fallback_file_name: Option<String>,
-    /// True when upstream release metadata failed for a multi-artifact release:
-    /// we can still use Hopper's exact `(purl, file_name)` copy, but must not
-    /// fall back to fetching an arbitrary preferred asset upstream.
-    hopper_only: bool,
-}
-
-async fn predecessor_with_retry(
-    purl: &Purl,
-    label: &str,
-    cancel: &Arc<AtomicBool>,
-) -> Result<Option<Previous>> {
-    let mut attempt = 0;
-    let key = purl.to_string();
-    loop {
-        check_cancelled(cancel)?;
-        let purl_attempt = purl.clone();
-        let label_attempt = label.to_owned();
-        let resolved =
-            tokio::task::spawn_blocking(move || predecessor(&purl_attempt, &label_attempt)).await?;
-        match resolved {
-            Ok(previous) => return Ok(previous),
-            Err(error)
-                if is_transient_registry_error(&error) && attempt < REGISTRY_RETRY_DELAYS.len() =>
-            {
-                let delay = retry_delay(attempt, &key);
-                attempt += 1;
-                tracing::debug!(purl = %key, attempt, %error, "transient predecessor lookup failure; retrying");
-                sleep_unless_cancelled(delay, cancel).await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn is_no_release(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<ResolveError>(),
-        Some(ResolveError::Unresolved(
-            fletch::fetch::Unresolved::NoRelease
-        ))
-    )
-}
-
-fn is_unsupported_registry(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<ResolveError>(),
-        Some(ResolveError::Unresolved(
-            fletch::fetch::Unresolved::Unsupported
-        ))
-    )
-}
-
-/// Whether an upstream registry/fetch error looks transient (timeout, reset,
-/// 5xx, rate limit) and is worth a short retry.
-fn is_transient_registry_error(error: &anyhow::Error) -> bool {
-    if is_unsupported_registry(error) || is_no_release(error) {
-        return false;
-    }
-    let text = format!("{error:#}").to_ascii_lowercase();
-    [
-        "timed out",
-        "timeout",
-        "connection reset",
-        "broken pipe",
-        "unexpected eof",
-        "temporarily unavailable",
-        "429",
-        "502",
-        "503",
-        "504",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
-}
-
-fn retry_delay(attempt: usize, key: &str) -> Duration {
-    let base = REGISTRY_RETRY_DELAYS
-        .get(attempt)
-        .copied()
-        .unwrap_or(Duration::from_secs(1));
-    // Deterministic small jitter (0..128ms) spread across concurrent packages.
-    let jitter_ms = key.bytes().fold(0_u64, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(u64::from(b))
-    }) & 0x7f;
-    base + Duration::from_millis(jitter_ms)
-}
-
-async fn sleep_unless_cancelled(delay: Duration, cancel: &AtomicBool) -> Result<()> {
-    tokio::select! {
-        () = tokio::time::sleep(delay) => check_cancelled(cancel),
-        () = cancelled(cancel) => anyhow::bail!("drift comparison cancelled"),
-    }
-}
-
-/// Select the prior version through fletch, carrying selectors which identify
-/// the artifact independently of its version. An explicit archive filename,
-/// including a PyPI wheel's tags, must match a counterpart in that release.
-fn predecessor(purl: &Purl, name: &str) -> Result<Option<Previous>> {
-    let Some(version) = purl.version() else {
-        return Ok(None);
-    };
-    let previous = match scan::fetch::previous_version(&purl.to_string()) {
-        Ok(previous) => previous,
-        Err(error) if is_unsupported_registry(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let Some(previous) = previous else {
-        return Ok(None);
-    };
-    let previous = Purl::parse(&previous)?;
-    let selectors = ["arch", "platform", "classifier", "type"]
-        .into_iter()
-        .filter_map(|key| Some((key.to_owned(), purl.qualifier(key)?.to_owned())))
-        .collect();
-    let previous = previous.artifact(&selectors)?;
-    let filename = purl
-        .qualifier("file_name")
-        .or_else(|| (purl.typ() == "pypi").then_some(name));
-    let Some(filename) = filename else {
-        let locator = previous.to_string();
-        let candidate = scan::fetch::release_artifacts(&locator)
-            .ok()
-            .and_then(|matrix| {
-                matrix
-                    .candidates
-                    .into_iter()
-                    .find(|candidate| candidate.preferred)
-            });
-        return Ok(Some(Previous {
-            locator,
-            candidate,
-            fallback_file_name: None,
-            hopper_only: false,
-        }));
-    };
-    let Some(shape) = filename.rsplit_once(version) else {
-        return Ok(None);
-    };
-    let old_version = previous.version().context("predecessor has no version")?;
-    let expected_name = expected_predecessor_filename(shape, old_version);
-    match scan::fetch::release_artifacts(&previous.to_string()) {
-        Ok(artifacts) => Ok(
-            counterpart(artifacts, old_version, shape, &selectors).and_then(|candidate| {
-                Some(Previous {
-                    locator: candidate.artifact_purl.clone()?,
-                    candidate: Some(candidate),
-                    fallback_file_name: Some(expected_name.clone()),
-                    hopper_only: false,
-                })
-            }),
-        ),
-        Err(error) if is_transient_registry_error(&error) => {
-            // Fall back to Hopper's copy of the predecessor by PURL + expected
-            // filename if upstream release metadata is temporarily unreachable.
-            tracing::debug!(
-                purl = %previous,
-                file_name = %expected_name,
-                %error,
-                "upstream release artifacts unavailable; falling back to Hopper lookup"
-            );
-            Ok(Some(Previous {
-                locator: previous.to_string(),
-                candidate: None,
-                fallback_file_name: Some(expected_name),
-                hopper_only: true,
-            }))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn expected_predecessor_filename(shape: (&str, &str), old_version: &str) -> String {
-    format!("{}{old_version}{}", shape.0, shape.1)
-}
-
-fn counterpart(
-    artifacts: ArtifactMatrix,
-    version: &str,
-    shape: (&str, &str),
-    selectors: &std::collections::BTreeMap<String, String>,
-) -> Option<ArtifactCandidate> {
-    artifacts.candidates.into_iter().find(|candidate| {
-        if candidate.yanked
-            || candidate.checksum_mismatch
-            || candidate.file_name.rsplit_once(version) != Some(shape)
-            || selectors
-                .iter()
-                .any(|(key, value)| candidate.qualifiers.get(key) != Some(value))
-        {
-            return false;
-        }
-        candidate.artifact_purl.is_some()
-    })
 }
 
 struct Staged {
@@ -1057,23 +797,10 @@ impl Staged {
     }
 }
 
-fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
-    anyhow::ensure!(
-        !cancel.load(Ordering::Acquire),
-        "drift comparison cancelled"
-    );
-    Ok(())
-}
-
-async fn cancelled(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn a_discovered_predecessor_only_becomes_a_target_on_explicit_rescan() -> Result<()> {
@@ -1102,71 +829,6 @@ mod tests {
     }
 
     #[test]
-    fn unanalyzed_or_stale_baselines_are_refreshed_while_fresh_ones_are_skipped() {
-        let mut stamp = BaselineArtifact::default();
-        assert!(stamp.needs_refresh("current", 0));
-        stamp.held = true;
-        assert!(stamp.needs_refresh("current", 0));
-        stamp.has_result = true;
-        assert!(stamp.needs_refresh("current", 0));
-        stamp.traits_version = Some("current".into());
-        assert!(!stamp.needs_refresh("current", 0));
-    }
-
-    #[test]
-    fn baseline_reuse_accepts_same_rules_or_a_recent_confirmation() {
-        let mut stamp = BaselineArtifact {
-            traits_version: Some("baseline".into()),
-            analyzed_at: Some("2026-12-01T00:00:00Z".into()),
-            has_result: true,
-            ..BaselineArtifact::default()
-        };
-        let now =
-            scan::corpus_precheck::parse_rfc3339_epoch("2026-12-03T00:00:00Z").expect("test time");
-        assert!(stamp.reusable("current", now));
-        assert!(!stamp.reusable("current", now + 1));
-        assert!(stamp.reusable("baseline", now + 1));
-        stamp.analyzed_at = None;
-        assert!(!stamp.reusable("current", now));
-        assert!(!BaselineArtifact::default().reusable("current", now));
-    }
-
-    #[test]
-    fn predecessor_artifact_keeps_the_wheel_variant() -> Result<()> {
-        let artifacts = serde_json::from_value(serde_json::json!({
-            "locator": "pkg:pypi/example@1.9.0",
-            "candidates": [
-                {
-                    "artifact_purl": "pkg:pypi/example@1.9.0?file_name=example-1.9.0.tar.gz",
-                    "url": "https://example.com/example-1.9.0.tar.gz",
-                    "file_name": "example-1.9.0.tar.gz",
-                    "kind": "sdist",
-                    "preferred": true
-                },
-                {
-                    "artifact_purl": "pkg:pypi/example@1.9.0?file_name=example-1.9.0-cp311-none-any.whl",
-                    "url": "https://example.com/example-1.9.0-cp311-none-any.whl",
-                    "file_name": "example-1.9.0-cp311-none-any.whl",
-                    "kind": "wheel"
-                }
-            ]
-        }))?;
-        let chosen = counterpart(
-            artifacts,
-            "1.9.0",
-            ("example-", "-cp311-none-any.whl"),
-            &Default::default(),
-        );
-        assert_eq!(
-            chosen
-                .and_then(|candidate| candidate.artifact_purl)
-                .as_deref(),
-            Some("pkg:pypi/example@1.9.0?file_name=example-1.9.0-cp311-none-any.whl")
-        );
-        Ok(())
-    }
-
-    #[test]
     fn staged_baseline_is_bounded_and_releases_its_reservation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let spool = Arc::new(SpoolState {
@@ -1181,97 +843,6 @@ mod tests {
         assert!(Staged::write(&spool, "package.tgz", 2, &mut bytes.as_slice()).is_err());
         assert_eq!(spool.used.load(Ordering::Acquire), 0);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn transient_registry_error_classification_filters_permanent_failures() {
-        assert!(is_transient_registry_error(&anyhow::anyhow!(
-            "registry read failed: timed out"
-        )));
-        assert!(is_transient_registry_error(&anyhow::anyhow!(
-            "HTTP 503 Service Unavailable"
-        )));
-        assert!(is_transient_registry_error(&anyhow::anyhow!(
-            "connection reset by peer"
-        )));
-        assert!(!is_transient_registry_error(&anyhow::anyhow!(
-            "HTTP 404 Not Found"
-        )));
-        assert!(!is_transient_registry_error(&anyhow::Error::new(
-            ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease)
-        )));
-        assert!(!is_transient_registry_error(&anyhow::Error::new(
-            ResolveError::Unresolved(fletch::fetch::Unresolved::Unsupported)
-        )));
-    }
-
-    #[test]
-    fn no_release_is_distinguished_from_unsupported_for_hopper_fallback() {
-        let no_release = anyhow::Error::new(ResolveError::Unresolved(
-            fletch::fetch::Unresolved::NoRelease,
-        ));
-        let unsupported = anyhow::Error::new(ResolveError::Unresolved(
-            fletch::fetch::Unresolved::Unsupported,
-        ));
-        let timeout = anyhow::anyhow!("registry read failed: timed out");
-
-        assert!(is_no_release(&no_release));
-        assert!(!is_unsupported_registry(&no_release));
-        assert!(!is_transient_registry_error(&no_release));
-
-        assert!(is_unsupported_registry(&unsupported));
-        assert!(!is_no_release(&unsupported));
-
-        assert!(!is_no_release(&timeout));
-        assert!(!is_unsupported_registry(&timeout));
-    }
-
-    #[test]
-    fn expected_predecessor_filename_replaces_the_version_token() {
-        let shape = "example-2.0.0-cp311-none-any.whl"
-            .rsplit_once("2.0.0")
-            .expect("version present");
-        assert_eq!(
-            expected_predecessor_filename(shape, "1.9.0"),
-            "example-1.9.0-cp311-none-any.whl"
-        );
-    }
-
-    #[test]
-    fn retry_delay_is_bounded_and_deterministic() {
-        let d0 = retry_delay(0, "pkg:nuget/ScoutWall@1.3.2");
-        let d1 = retry_delay(1, "pkg:nuget/ScoutWall@1.3.2");
-        assert_eq!(d0, retry_delay(0, "pkg:nuget/ScoutWall@1.3.2"));
-        assert!(d0 >= REGISTRY_RETRY_DELAYS[0]);
-        assert!(d0 < REGISTRY_RETRY_DELAYS[0] + Duration::from_millis(128));
-        assert!(d1 >= REGISTRY_RETRY_DELAYS[1]);
-        assert!(d1 < REGISTRY_RETRY_DELAYS[1] + Duration::from_millis(128));
-    }
-
-    #[test]
-    fn baseline_artifact_decodes_optional_purl_for_predecessor_lookup() -> Result<()> {
-        let with_purl: BaselineArtifact = serde_json::from_value(serde_json::json!({
-            "sha256": "c1549613c6342a6257d6df284e72fde9647846e3180bb6703b94790e7b5ca899",
-            "purl": "pkg:nuget/ScoutWall@1.3.1",
-            "file_name": "scoutwall.1.3.1.nupkg",
-            "size": 268020,
-            "held": true,
-            "has_result": true
-        }))?;
-        assert_eq!(with_purl.purl, "pkg:nuget/ScoutWall@1.3.1");
-        assert_eq!(with_purl.file_name, "scoutwall.1.3.1.nupkg");
-        assert!(with_purl.held);
-        assert!(with_purl.has_result);
-
-        let without_purl: BaselineArtifact = serde_json::from_value(serde_json::json!({
-            "sha256": "c1549613c6342a6257d6df284e72fde9647846e3180bb6703b94790e7b5ca899",
-            "size": 268020,
-            "held": true,
-            "has_result": false
-        }))?;
-        assert!(without_purl.purl.is_empty());
-        assert!(without_purl.file_name.is_empty());
         Ok(())
     }
 }

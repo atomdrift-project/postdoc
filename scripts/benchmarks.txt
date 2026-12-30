@@ -159,21 +159,29 @@ Use worker-heap-benchmark with a distinct output directory to collect sampled
 heap profiles. Sampling changes timing: never compare a profiled run's wall
 time against an unprofiled run. Profiles are stored under output/heap, on disk.
 
-Server benchmark (HTTP upload, analysis, and the full-result response):
+Server benchmark (HTTP upload or PURL fetch, analysis, and full-result response):
 
   make server-benchmark SERVER_BENCH_PATH=/var/tmp/triage BENCH_FETCH=none \
     SERVER_BENCH_OUT=out/server-before BENCH_BINARY=/path/to/baseline
 
+  make server-purl-benchmark SERVER_PURL_BENCH_OUT=out/server-purl-before \
+    BENCH_BINARY=/path/to/baseline
+
 The harness starts `postdoc serve` with no hopper, LLM, or metrics push, and
-uploads each distinct file once over the v1 raw upload protocol, reading its
-NDJSON progress stream through to the full result. It runs on Linux and macOS
-and does not exercise the worker's hopper download/prefetch path. Each output
-directory must be new. SERVER_BENCH_WORKERS overrides the server's slot count
-and SERVER_BENCH_PORT its port. BENCH_FETCH defaults to all, which follows
-the dependencies and URLs a sample names: use none for hostile corpora and
-for repeatable timing. Rules and models are whatever the binary resolves. Pin
-them with SCAN_FEED or CLEAVE_TRAITS_DIR and SCAN_MODELS_DIR, and check that
-traits_commit and model_commit in stats-before.json match between runs.
+drives each distinct input once over `/v1/analyze?full=1&reanalyze=1`, reading
+its NDJSON progress stream through to the full result. When the dataset path
+is a directory, each distinct file is uploaded as bytes; when it is a file,
+each non-empty, non-`#` line is sent as `?purl=` (see `scripts/bench-purls.txt`
+for the default PURL list). It runs on Linux and macOS and does not exercise
+the worker's hopper download/prefetch path. Each output directory must be new.
+SERVER_BENCH_WORKERS overrides the server's slot count and SERVER_BENCH_PORT
+its port. BENCH_FETCH defaults to all, which follows the dependencies and URLs
+a sample names: use none for hostile corpora and for repeatable timing (PURL
+inputs still fetch the requested package itself, and reuse fletch's blob cache
+under XDG_CACHE_HOME unless isolated). Rules and models are whatever the binary
+resolves. Pin them with SCAN_FEED or CLEAVE_TRAITS_DIR and SCAN_MODELS_DIR, and
+check that traits_commit and model_commit in stats-before.json match between
+runs.
 
 The harness runs one client per slot unless --clients says otherwise. The
 server still refuses a big upload (over 8 MiB in scan 3.2) with 429 while

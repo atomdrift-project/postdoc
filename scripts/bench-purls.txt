@@ -1,0 +1,21 @@
+# Production PURL sample for `make server-purl-benchmark` (or
+# `python3 scripts/bench-server.py scripts/bench-purls.txt out/server-purl-bench`).
+# One PURL per line; blank lines and `#` comment lines are ignored.
+pkg:cargo/koris-client@0.1.0
+pkg:cargo/ffzip-rs@0.2.0
+pkg:golang/github.com/tonkago/tonkagoheadless@v0.1.0-beta.3.0.20261230104956-8fa64c5b3308
+pkg:pypi/auryn-sql@1.15.7
+pkg:cargo/liquidrust@0.3.0
+pkg:npm/framotion@0.12.0
+pkg:npm/co-maintainer@0.7.69
+pkg:cargo/oracle-ir-grammar@0.36.1
+pkg:npm/%40contentful/f36-notification@6.37.3
+pkg:golang/github.com/reoring/go4t@v0.14.0
+pkg:golang/github.com/MadAppGang/magmux@v0.20.9
+pkg:golang/github.com/a-h-i/autark8s@v0.0.0-20261230115032-097399e3da41
+pkg:golang/github.com/composiohq/agent-orchestrator/backend@v0.0.0-20261230114800-1a7d7eac7e67
+pkg:pypi/falkordb-auryn@1.15.7
+pkg:pypi/planetary-datasets@0.0.335
+pkg:pypi/frame-security@1.6.1
+pkg:pypi/django-cfg@2.4.301
+pkg:golang/github.com/plantoncloud/project-planton@v0.5.86

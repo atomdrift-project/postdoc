@@ -100,6 +100,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod admission;
 mod allocator;
+mod drift;
 mod inflight;
 mod memory;
 mod renewal;

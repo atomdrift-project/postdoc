@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Measure the HTTP server's request latency, throughput, and peak memory.
 
-Every distinct file in a dataset is uploaded to /v1/analyze?full=1&reanalyze=1 by
-a client per analysis slot, with analysis-result caches off. An upload refused
-for capacity is sent again once the rest are answered, no more at a time than
-the whale lane holds. No hopper, LLM, or metrics receiver is contacted.
-Fetch=all follows what a sample references: it may contact package registries
-and any URL the dataset names. Sampling and timing must use separate runs.
+Accepts either a directory of local files (each distinct file uploaded to
+/v1/analyze?full=1&reanalyze=1) or a text file listing one PURL per line
+(each distinct PURL posted to /v1/analyze?purl=...&full=1&reanalyze=1).
+Requests run with a client per analysis slot and analysis-result caches off.
+A request refused for capacity is sent again once the rest are answered, no
+more at a time than the whale lane holds. No hopper, LLM, or metrics receiver
+is contacted. Fetch=all follows what a sample references (and PURL inputs
+always fetch the requested package): it may contact package registries and any
+URL the dataset names. Sampling and timing must use separate runs.
 """
 
 import argparse
@@ -17,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import secrets
 import shutil
@@ -24,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 
 from bench_host_memory import mac_host_state
 
@@ -84,8 +89,159 @@ def refusal(status, last):
     return "truncated" if status == 200 else f"http_{status}"
 
 
+def job_key(row):
+    """Stable per-job identifier used for response filenames and retry matching."""
+    return row["id"] if "id" in row else row["sha256"]
+
+
+def load_dataset(dataset):
+    """Load either a directory of files or a line-delimited PURL list.
+
+    Returns (kind, manifest, jobs) where kind is 'files' or 'purls', manifest
+    lists every input entry, and jobs deduplicates identical work so two
+    requests never share an in-flight analysis and distort latency.
+    """
+    if dataset.is_dir():
+        manifest, jobs, seen = [], [], set()
+        for path in sorted(p for p in dataset.rglob("*") if p.is_file() and not p.is_symlink()):
+            if not path.name.isascii():
+                raise ValueError(f"X-Filename must be ASCII: {path}")
+            with path.open("rb") as stream:
+                sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            row = {"path": str(path.relative_to(dataset)), "bytes": path.stat().st_size, "sha256": sha}
+            manifest.append(row)
+            # Uploads of the same bytes share one analysis, so a duplicate would
+            # report another request's work as its own latency.
+            if sha not in seen:
+                seen.add(sha)
+                jobs.append(row)
+        if not jobs:
+            raise ValueError("dataset has no regular files")
+        return "files", manifest, jobs
+
+    if dataset.is_file():
+        manifest, jobs, seen = [], [], set()
+        for lineno, raw in enumerate(dataset.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if not line.startswith("pkg:") or any(ch.isspace() for ch in line):
+                raise ValueError(f"{dataset}:{lineno}: expected a PURL starting with pkg:, got {line!r}")
+            row = {"purl": line, "id": hashlib.sha256(line.encode("utf-8")).hexdigest()}
+            manifest.append(row)
+            # Two requests for the same PURL share one in-flight analysis.
+            if line not in seen:
+                seen.add(line)
+                jobs.append(row)
+        if not jobs:
+            raise ValueError("dataset has no PURLs")
+        return "purls", manifest, jobs
+
+    raise ValueError(f"dataset must be a directory of files or a PURL list file: {dataset}")
+
+
+def purl_analyze_route(purl):
+    """Build the /v1/analyze query string for a PURL without unescaping %XX."""
+    query = urllib.parse.urlencode([("purl", purl), ("full", "1"), ("reanalyze", "1")])
+    return "/v1/analyze?" + query
+
+
+def read_response(response, saved):
+    """Save a /v1/analyze stream and return (outcome, metadata) from its result."""
+    status = response.status
+    last = {}
+    extra = {}
+    outcome = None
+    while line := response.readline():
+        saved.write(line)
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        # Progress frames come first; the version 8 header starts the result,
+        # and every line after it belongs to it. The first file record carries
+        # the root artifact's byte size and digest (needed for PURL inputs).
+        if message.get("v") == 8 and "scan" in message:
+            first = response.readline()
+            if first:
+                saved.write(first)
+                try:
+                    record = json.loads(first)
+                except ValueError:
+                    record = None
+                if isinstance(record, dict):
+                    if isinstance(record.get("size"), int):
+                        extra["bytes"] = record["size"]
+                    if isinstance(record.get("sha256"), str):
+                        extra["sha256"] = record["sha256"]
+                shutil.copyfileobj(response, saved, MIB)
+                outcome = "analyzed"
+            break
+        last = message
+    return outcome or refusal(status, last), extra
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+PHASES_LINE = re.compile(r"<-- 200 OK\b.*\bkey=(?:purl|sha|url):(\S+).*\bphases=(.+?) classification=")
+PHASE_PAIR = re.compile(r"([a-zA-Z0-9:+_-]+)=(\d+)")
+DRIFT_COMPLETE_LINE = re.compile(r"\bdrift comparison complete\b")
+DRIFT_KV = re.compile(r'([a-z0-9_]+)=("[^"]*"|\S+)')
+
+
+def parse_server_log(text):
+    """Extract aggregate phase timings and release-drift stats from server.log."""
+    clean = ANSI_ESCAPE.sub("", text)
+    phases_ms = {}
+    drift_comparisons = []
+    deferred = skipped = shed = unavailable = 0
+    for line in clean.splitlines():
+        match = PHASES_LINE.search(line)
+        if match:
+            for name, ms in PHASE_PAIR.findall(match.group(2)):
+                phases_ms[name] = phases_ms.get(name, 0) + int(ms)
+            continue
+        if DRIFT_COMPLETE_LINE.search(line):
+            fields = {k: v.strip('"') for k, v in DRIFT_KV.findall(line)}
+            entry = {
+                "purl": fields.get("purl", ""),
+                "baseline": fields.get("baseline", ""),
+                "mode": fields.get("mode", ""),
+                "source": fields.get("source", ""),
+                "parallel_cleave": fields.get("parallel_cleave") == "true",
+            }
+            for metric in ("baseline_bytes", "resolve_ms", "fetch_ms", "analyze_ms",
+                           "compare_ms", "opinion_ms", "total_ms"):
+                if metric in fields and fields[metric].isdigit():
+                    entry[metric] = int(fields[metric])
+            drift_comparisons.append(entry)
+        elif "drift deferred to background" in line:
+            deferred += 1
+        elif "drift skipped: no distinct predecessor" in line:
+            skipped += 1
+        elif "drift background" in line and "shed" in line:
+            shed += 1
+        elif "drift comparison unavailable" in line or "background drift preparation unavailable" in line:
+            unavailable += 1
+    drift = None
+    if drift_comparisons or deferred or skipped or shed or unavailable:
+        timing_keys = ("resolve_ms", "fetch_ms", "analyze_ms", "compare_ms", "opinion_ms", "total_ms")
+        drift = {
+            "inline": sum(1 for row in drift_comparisons if row["mode"] == "inline"),
+            "background_completed": sum(1 for row in drift_comparisons if row["mode"] == "background"),
+            "deferred": deferred,
+            "skipped_no_predecessor": skipped,
+            "shed": shed,
+            "unavailable": unavailable,
+            "sum_ms": {key: sum(row.get(key, 0) for row in drift_comparisons) for key in timing_keys},
+            "comparisons": drift_comparisons,
+        }
+    return phases_ms, drift
+
+
 def latency_summary(rows):
-    """Nearest-rank latency percentiles in milliseconds, by upload size class."""
+    """Nearest-rank latency percentiles in milliseconds, by payload size class."""
     def summarize(name, values):
         values = sorted(values)
         if not values:
@@ -96,52 +252,66 @@ def latency_summary(rows):
 
     classes = {name: [] for name, _ in SIZE_CLASSES}
     for row in rows:
-        name = next(name for name, bound in SIZE_CLASSES if row["bytes"] < bound)
-        classes[name].append(row["latency_ms"])
+        size = row.get("bytes")
+        if size is not None:
+            name = next(name for name, bound in SIZE_CLASSES if size < bound)
+            classes[name].append(row["latency_ms"])
     return [summarize(name, values) for name, values in classes.items()] + [
         summarize("all", [row["latency_ms"] for row in rows])]
 
 
 def upload(port, token, root, row, responses, timeout, origin):
-    """POST one file, save the body, and report how the request ended.
+    """POST one file or PURL, save the body, and report how the request ended.
 
     Latency runs from before the connection opens to the last byte of the
-    answer, so it includes the upload and any wait for an analysis slot.
+    answer, so it includes the transfer/fetch and any wait for an analysis slot.
     """
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout, blocksize=MIB)
     started = time.monotonic()
-    status, outcome = 0, None
+    status, outcome, extra = 0, None, {}
     try:
-        with (root / row["path"]).open("rb") as body:
-            connection.request("POST", "/v1/analyze?full=1&reanalyze=1", body=body, headers={
-                "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
-                "Content-Length": str(row["bytes"]), "X-Filename": Path(row["path"]).name})
+        if "purl" in row:
+            connection.request("POST", purl_analyze_route(row["purl"]), headers={
+                "Authorization": "Bearer " + token, "Content-Length": "0"})
+        else:
+            with (root / row["path"]).open("rb") as body:
+                connection.request("POST", "/v1/analyze?full=1&reanalyze=1", body=body, headers={
+                    "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
+                    "Content-Length": str(row["bytes"]), "X-Filename": Path(row["path"]).name})
         response = connection.getresponse()
         status = response.status
-        last = {}
-        with (responses / (row["sha256"] + ".json")).open("wb") as saved:
-            for line in response:
-                saved.write(line)
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(message, dict):
-                    continue
-                # Progress frames come first; the version 8 header starts the
-                # result, and every line after it belongs to it.
-                if message.get("v") == 8 and "scan" in message:
-                    shutil.copyfileobj(response, saved, MIB)
-                    outcome = "analyzed"
-                    break
-                last = message
-        outcome = outcome or refusal(status, last)
+        with (responses / (job_key(row) + ".json")).open("wb") as saved:
+            outcome, extra = read_response(response, saved)
     except (OSError, http.client.HTTPException) as error:
         status, outcome = 0, f"transport: {error!r}"
     finally:
         connection.close()
-    return {**row, "status": status, "outcome": outcome, "attempts": row.get("attempts", 0) + 1,
+    # Keep manifest bytes/sha256 for file uploads; fill them from v8 for PURLs.
+    return {**extra, **row, "status": status, "outcome": outcome,
+            "attempts": row.get("attempts", 0) + 1,
             "start_s": round(started - origin, 3),
+            "latency_ms": round((time.monotonic() - started) * 1000)}
+
+
+def warmup_synthetic(port, token, destination, timeout):
+    """Warm rule loading with a tiny local upload so PURL caches stay untouched."""
+    payload = b"\n"
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout, blocksize=MIB)
+    started = time.monotonic()
+    status, outcome = 0, None
+    try:
+        connection.request("POST", "/v1/analyze?full=1&reanalyze=1", body=payload, headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(payload)), "X-Filename": "warmup.txt"})
+        response = connection.getresponse()
+        status = response.status
+        with destination.open("wb") as saved:
+            outcome, _ = read_response(response, saved)
+    except (OSError, http.client.HTTPException) as error:
+        status, outcome = 0, f"transport: {error!r}"
+    finally:
+        connection.close()
+    return {"path": "warmup.txt", "status": status, "outcome": outcome,
             "latency_ms": round((time.monotonic() - started) * 1000)}
 
 
@@ -176,29 +346,18 @@ def main():
     parser.add_argument("--heap", action="store_true")
     args = parser.parse_args()
     macos = platform.system() == "Darwin"
-    if not args.dataset.is_dir() or any(n is not None and n < 1 for n in (args.workers, args.clients)):
-        parser.error("dataset must be a directory and worker/client counts must be positive")
+    if any(n is not None and n < 1 for n in (args.workers, args.clients)):
+        parser.error("worker/client counts must be positive")
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error(f"not executable: {args.binary}")
     output = args.output.resolve()
     root = args.dataset.resolve()
     if output == root or root in output.parents:
         parser.error("output must be outside the input dataset")
-    manifest, jobs, seen = [], [], set()
-    for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()):
-        if not path.name.isascii():
-            parser.error(f"X-Filename must be ASCII: {path}")
-        with path.open("rb") as stream:
-            sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        row = {"path": str(path.relative_to(root)), "bytes": path.stat().st_size, "sha256": sha}
-        manifest.append(row)
-        # Uploads of the same bytes share one analysis, so a duplicate would
-        # report another request's work as its own latency.
-        if sha not in seen:
-            seen.add(sha)
-            jobs.append(row)
-    if not jobs:
-        parser.error("dataset has no regular files")
+    try:
+        kind, manifest, jobs = load_dataset(root)
+    except ValueError as error:
+        parser.error(str(error))
     output.mkdir(parents=True, exist_ok=False)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     responses, failures, scratch = output / "responses", output / "failures", output / "scratch"
@@ -224,6 +383,7 @@ def main():
     with args.binary.open("rb") as stream:
         binary_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     (output / "config.json").write_text(json.dumps({
+        "dataset": str(root), "input_kind": kind,
         "binary": str(args.binary.resolve()), "binary_sha256": binary_sha,
         "workers": args.workers, "clients": args.clients, "max_rss_gb": args.max_rss_gb,
         "fetch": args.fetch, "heap_sampling": args.heap, "allocator_config": args.allocator_config,
@@ -264,10 +424,14 @@ def main():
         (output / "stats-before.json").write_text(json.dumps(stats, indent=2) + "\n")
         clients = args.clients or stats["slots"]
         # A server loads its rules on the first analysis and keeps them. Pay
-        # that before the clock starts, on the smallest input, rather than
-        # charge it to whichever requests happen to arrive first.
-        warmup = upload(args.port, token, root, min(jobs, key=lambda row: row["bytes"]),
-                        responses, args.timeout, time.monotonic())
+        # that before the clock starts, on the smallest input (or a synthetic
+        # 1-byte upload for PURLs so no registry cache is warmed asymmetrically),
+        # rather than charge it to whichever requests happen to arrive first.
+        if kind == "purls":
+            warmup = warmup_synthetic(args.port, token, output / "warmup.json", args.timeout)
+        else:
+            warmup = upload(args.port, token, root, min(jobs, key=lambda row: row["bytes"]),
+                            responses, args.timeout, time.monotonic())
         origin = time.monotonic()
         with (output / "memory.jsonl").open("w") as memory:
             def sample():
@@ -310,8 +474,9 @@ def main():
             # router to place on another host. This host is the whole fleet,
             # so what it refused is sent again, no more at a time than it holds.
             refused = [row for row in rows if row["outcome"] == "at_capacity"]
-            again = {row["sha256"]: row for row in answers(refused, stats["whale_slots"]["max"])}
-            rows = [again.get(row["sha256"], row) for row in rows]
+            if refused:
+                again = {job_key(row): row for row in answers(refused, max(1, stats["whale_slots"]["max"]))}
+                rows = [again.get(job_key(row), row) for row in rows]
             # Retained memory, once response bodies and request state have dropped.
             time.sleep(1)
             sample()
@@ -324,14 +489,15 @@ def main():
         # before the fingerprint children below can raise it.
         kernel_peak_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (MIB if macos else 1024)
         unanswered = [row for row in rows if row["status"] == 0 or row["status"] >= 429
-                      or row["outcome"] in ("truncated", "at_capacity")]
+                      or row["outcome"] in ("truncated", "at_capacity", "unavailable")]
         if unanswered:
             raise RuntimeError(f"{len(unanswered)} of {len(rows)} requests went unanswered; see requests.json")
         # A refusal is an outcome, not a result: keep it out of the fingerprints.
         analyzed = [row for row in rows if row["outcome"] == "analyzed"]
         for row in rows:
             if row["outcome"] != "analyzed":
-                (responses / (row["sha256"] + ".json")).rename(failures / (row["sha256"] + ".json"))
+                name = job_key(row) + ".json"
+                (responses / name).rename(failures / name)
         fingerprint = [sys.executable, str(Path(__file__).with_name("detect-fingerprint.py")), str(responses)]
         for name, extra in (("fingerprint.json", []), ("fingerprint-content.json", ["--content"])):
             with (output / name).open("w") as target:
@@ -340,13 +506,14 @@ def main():
         outcomes = {}
         for row in rows:
             outcomes[row["outcome"]] = outcomes.get(row["outcome"], 0) + 1
+        phases_ms, drift_summary = parse_server_log((output / "server.log").read_text(encoding="utf-8", errors="replace"))
         summary = {
-            "files": len(manifest), "jobs": len(jobs), "outcomes": outcomes, "deferred": len(refused),
+            kind: len(manifest), "jobs": len(jobs), "outcomes": outcomes, "deferred": len(refused),
             "slots": stats["slots"], "clients": clients, "ready_s": round(ready_s, 3),
             "warmup": {name: warmup[name] for name in ("path", "outcome", "latency_ms")},
             "wall_s": round(wall_s, 3),
-            "throughput_jps": round(len(analyzed) / wall_s, 3),
-            "throughput_mib_s": round(sum(row["bytes"] for row in analyzed) / MIB / wall_s, 3),
+            "throughput_jps": round(len(analyzed) / wall_s, 3) if wall_s > 0 else 0.0,
+            "throughput_mib_s": round(sum(row.get("bytes", 0) for row in analyzed) / MIB / wall_s, 3) if wall_s > 0 else 0.0,
             "latency": latency_summary(analyzed),
             "peak_rss_mib": round(kernel_peak_mib, 1),
             "sampled_peak_rss_mib": round(peak_kib / 1024, 1),
@@ -355,6 +522,11 @@ def main():
             "cpu_s": round(cpu_s, 1),
             "heap_sampling": args.heap,
         }
+        if phases_ms:
+            summary["phases_ms"] = phases_ms
+        if drift_summary:
+            summary["drift"] = {k: v for k, v in drift_summary.items() if k != "comparisons"}
+            (output / "drift.json").write_text(json.dumps(drift_summary, indent=2) + "\n")
         if mac_start:
             summary["macos_memory"] = {"start": mac_start, "final": mac_final,
                                        "peak_pressure_level": mac_pressure}

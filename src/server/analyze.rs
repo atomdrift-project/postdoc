@@ -9,13 +9,14 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use tokio::runtime::Handle;
 
 use super::corpus::Corpus;
+use super::drift::{self, PendingDrift};
 use super::error::ApiError;
 use super::flight::{Flight, FlightKey, Outcome};
 use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestGuard};
@@ -205,13 +206,15 @@ impl Leader {
         let policy = self.follow.policy;
         let uploader = self.state.uploader.clone();
         let origin = self.origin.clone();
-        let corpus = self.state.corpus.clone();
+        let state_bg = Arc::clone(&self.state);
         let scanners = Arc::clone(&self.state.config.scanners);
-        // Captured here, on the runtime, for the one corpus call the PURL
-        // fallback makes from the blocking thread.
+        // Captured here, on the runtime, for corpus lookups and concurrent
+        // drift preparation from the blocking thread.
         let runtime = Handle::current();
         let tracker = phase.clone();
         let refresh = self.follow.refresh;
+        let pending_drift: Arc<Mutex<Vec<PendingDrift>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_out = Arc::clone(&pending_drift);
         let work = move || {
             // A factory, not one value: a PURL analyzes every file of its
             // release, each under the same request context.
@@ -251,8 +254,11 @@ impl Leader {
                     &analysis,
                     refresh,
                     hopper,
-                    (corpus.as_ref(), &runtime),
+                    &state_bg,
+                    &resources,
+                    &runtime,
                     &scanners,
+                    &pending_out,
                 ),
                 Job::Url(url) => classify_url(&url, analysis(), hopper, &scanners),
             }
@@ -280,15 +286,21 @@ impl Leader {
             &phases,
             outcome,
         ) {
-            Ok(result) => self.file(result).await,
+            Ok(result) => {
+                let deferred = std::mem::take(
+                    &mut *pending_drift.lock().unwrap_or_else(PoisonError::into_inner),
+                );
+                self.file(result, deferred).await
+            }
             Err(refusal) => Outcome::Failed(refusal),
         }
     }
 
     /// Index the verdict and renew it on hopper before followers are answered,
     /// so a lookup that follows the answer finds it. Off the reactor: the index
-    /// is files, and a full upload queue blocks.
-    async fn file(&self, mut result: Box<ScanResult>) -> Outcome {
+    /// is files, and a full upload queue blocks. Any detached drift work is
+    /// spawned strictly after `renew`, so Hopper renewals stay ordered per SHA.
+    async fn file(&self, mut result: Box<ScanResult>, deferred: Vec<PendingDrift>) -> Outcome {
         let state = Arc::clone(&self.state);
         let purl = self.flight.key().purl().map(str::to_owned);
         let url = self.flight.key().url().map(str::to_owned);
@@ -324,7 +336,14 @@ impl Leader {
         })
         .await;
         match filed {
-            Ok(result) => Outcome::Report(result),
+            Ok(result) => {
+                if !lowers {
+                    for pending in deferred {
+                        drift::spawn_background(&self.state, pending);
+                    }
+                }
+                Outcome::Report(result)
+            }
             Err(e) => {
                 tracing::error!(id = self.request_id, error = %e, "filing the verdict panicked");
                 Outcome::Failed(ApiError::internal())
@@ -616,23 +635,45 @@ pub(super) fn upload_artifact(
 /// `template` builds each file's analysis. `corpus` comes with the runtime it
 /// is read on: this runs on a blocking thread, and the answered files and the
 /// registry fallback are looked up by blocking on it.
+#[allow(clippy::too_many_arguments)]
 fn classify_purl<'a>(
     purl: &str,
     template: &dyn Fn() -> Analysis<'a>,
     refresh: bool,
     hopper: Option<(&Uploader, Option<&Origin>)>,
-    (corpus, runtime): (Option<&Arc<Corpus>>, &Handle),
+    state: &Arc<AppState>,
+    resources: &Arc<ModelResources>,
+    runtime: &Handle,
     scanners: &Scanners,
+    pending_drift: &Arc<Mutex<Vec<PendingDrift>>>,
 ) -> anyhow::Result<ScanResult> {
     use fletch::RefLocator;
 
+    let corpus = state.corpus.as_ref();
     let first = template();
-    let (phase, cancellation) = (first.phase, first.cancellation);
+    let (phase, cancellation, follow) = (first.phase, first.cancellation, first.follow);
+    let origin = hopper.and_then(|(_, origin)| origin.cloned());
+    let revision = cleave::cache::traits_revision_fingerprint();
     let mark = |name: &str| {
         if let Some(p) = phase {
             p.set(name);
         }
     };
+    // Start predecessor lookup/fetch immediately when the PURL does not depend
+    // on the fetched filename (everything except unqualified PyPI releases).
+    let mut preparation = (!drift::needs_filename(purl))
+        .then(|| {
+            drift::start(
+                state,
+                runtime,
+                Arc::clone(resources),
+                purl,
+                None,
+                follow,
+                revision,
+            )
+        })
+        .flatten();
     // Before cleave sees the initial bytes. Kept distinct from `fetch+graft`,
     // the later dependency-fetch phase inside the report pipeline.
     mark("purl:fetch");
@@ -679,6 +720,7 @@ fn classify_purl<'a>(
         }
     };
     if let Some((name, bytes)) = fallback {
+        drop(preparation);
         mark("purl:registry-document");
         let hopper_route = offer_registry_fallback(
             corpus.map(|corpus| (corpus.as_ref(), runtime)),
@@ -701,13 +743,46 @@ fn classify_purl<'a>(
 
     mark("purl:payload");
     let (bytes, name, rec) = fetched?;
+    // For unqualified PyPI releases, start predecessor prep as soon as the
+    // fetched wheel/sdist filename is known so it overlaps cleave + graft.
+    if preparation.is_none() {
+        preparation = drift::start(
+            state,
+            runtime,
+            Arc::clone(resources),
+            purl,
+            Some(&name),
+            follow,
+            revision,
+        );
+    }
     let artifact = Artifact {
         bytes,
         name: &name,
         rec: &rec,
         registry: registry_provenance.as_ref(),
     };
-    let mut worst = classify_artifact(artifact, first, hopper, scanners)?;
+    let (mut worst, deferred) = classify_artifact_with_drift(
+        artifact,
+        first,
+        hopper,
+        scanners,
+        preparation.map(|prep| DriftContext {
+            state,
+            runtime,
+            preparation: prep,
+            resources,
+            purl,
+            revision,
+            origin: origin.clone(),
+        }),
+    )?;
+    if let Some(pending) = deferred {
+        pending_drift
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(pending);
+    }
 
     // A PURL that selects one file of its release (a `file_name`, a
     // `checksum`, a subpath) asks about that file alone.
@@ -793,16 +868,39 @@ fn classify_purl<'a>(
             // the files that could. Before every file was judged, none of
             // these were.
             let judged_file = fetched.and_then(|(bytes, name, rec)| {
+                let sibling_prep = drift::start(
+                    state,
+                    runtime,
+                    Arc::clone(resources),
+                    &file_purl,
+                    Some(&name),
+                    follow,
+                    revision,
+                );
                 let artifact = Artifact {
                     bytes,
                     name: &name,
                     rec: &rec,
                     registry: registry_provenance.as_ref(),
                 };
-                classify_artifact(artifact, template(), hopper, scanners)
+                classify_artifact_with_drift(
+                    artifact,
+                    template(),
+                    hopper,
+                    scanners,
+                    sibling_prep.map(|prep| DriftContext {
+                        state,
+                        runtime,
+                        preparation: prep,
+                        resources,
+                        purl: &file_purl,
+                        revision,
+                        origin: origin.clone(),
+                    }),
+                )
             });
-            let result = match judged_file {
-                Ok(result) => result,
+            let (result, sibling_deferred) = match judged_file {
+                Ok(pair) => pair,
                 Err(error) if cancelled() => return Err(error),
                 Err(error) => {
                     tracing::warn!(purl, file = %file_purl, error = %format!("{error:#}"), "release file not judged; answering without it");
@@ -810,6 +908,12 @@ fn classify_purl<'a>(
                     continue;
                 }
             };
+            if let Some(pending) = sibling_deferred {
+                pending_drift
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(pending);
+            }
             if !seen.insert(result.sha256.clone()) {
                 continue;
             }
@@ -917,14 +1021,25 @@ struct Artifact<'r> {
     registry: Option<&'r scan::provenance::RegistryProvenance>,
 }
 
-/// Classify one fetched file, run the scanners over it, then offer it to
-/// hopper.
-fn classify_artifact(
+struct DriftContext<'a> {
+    state: &'a Arc<AppState>,
+    runtime: &'a Handle,
+    preparation: drift::Preparation,
+    resources: &'a Arc<ModelResources>,
+    purl: &'a str,
+    revision: i64,
+    origin: Option<Origin>,
+}
+
+/// Classify one fetched file, run the scanners over it, merge or defer its
+/// release-drift comparison, then offer it to hopper.
+fn classify_artifact_with_drift(
     artifact: Artifact<'_>,
     template: Analysis<'_>,
     hopper: Option<(&Uploader, Option<&Origin>)>,
     scanners: &Scanners,
-) -> anyhow::Result<ScanResult> {
+    drift_ctx: Option<DriftContext<'_>>,
+) -> anyhow::Result<(ScanResult, Option<PendingDrift>)> {
     let Artifact {
         bytes,
         name,
@@ -932,11 +1047,15 @@ fn classify_artifact(
         registry,
     } = artifact;
     let phase = template.phase;
-    let cancel = template.cancellation.map(AsRef::as_ref);
+    let follow = template.follow;
+    let cancel_arc = template.cancellation;
+    let cancel = cancel_arc.map(AsRef::as_ref);
     let bytes = bytes::Bytes::from(bytes);
+    let mut diff_input = None;
+    let want_drift = drift_ctx.is_some();
     // Not on the registry fallback: that is the registry's document, not the
     // artifact, and its verdict is redirected or suppressed.
-    let result = scanners.run_with(
+    let mut result = scanners.run_with(
         Input::Bytes {
             bytes: &bytes,
             name,
@@ -949,11 +1068,30 @@ fn classify_artifact(
                 Analysis {
                     label: name,
                     root_registry: registry,
+                    retain_diff: want_drift.then_some(&mut diff_input),
                     ..template
                 },
             )
         },
     )?;
+
+    let deferred = drift_ctx.zip(diff_input).and_then(|(ctx, diff_input)| {
+        drift::observe_or_defer(
+            ctx.state,
+            ctx.runtime,
+            ctx.preparation,
+            ctx.resources,
+            follow,
+            bytes.clone(),
+            name,
+            ctx.purl,
+            (diff_input, ctx.revision),
+            &mut result,
+            cancel_arc,
+            phase,
+            ctx.origin,
+        )
+    });
 
     // Offer the artifact — bytes, registry record, and fetch provenance —
     // before its verdict, exactly as the CLI (`scan purl --hopper`) and the
@@ -980,7 +1118,7 @@ fn classify_artifact(
             );
         });
     }
-    Ok(result)
+    Ok((result, deferred))
 }
 
 /// Fetch an exact URL verbatim and classify it. The result carries the SHA-256

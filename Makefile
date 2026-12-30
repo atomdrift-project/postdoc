@@ -135,18 +135,28 @@ quick:
 # what a sample references, so pass none for a corpus of hostile samples.
 SERVER_BENCH_PATH ?= $(HOME)/data/benchmark/realworld-small
 SERVER_BENCH_OUT ?= out/server-bench
+SERVER_BENCH_PURLS ?= scripts/bench-purls.txt
+SERVER_PURL_BENCH_OUT ?= out/server-purl-bench
 SERVER_BENCH_PORT ?= 49997
 SERVER_BENCH_WORKERS ?=
 BENCH_BINARY ?= target/release/postdoc
 BENCH_FETCH ?= all
 
-.PHONY: server-benchmark server-heap-benchmark
+.PHONY: server-benchmark server-heap-benchmark server-purl-benchmark server-purl-heap-benchmark
 server-benchmark:
 	python3 scripts/bench-server.py "$(SERVER_BENCH_PATH)" "$(SERVER_BENCH_OUT)" \
 	  --binary "$(BENCH_BINARY)" --port "$(SERVER_BENCH_PORT)" $(if $(SERVER_BENCH_WORKERS),--workers "$(SERVER_BENCH_WORKERS)") --fetch "$(BENCH_FETCH)"
 
 server-heap-benchmark:
 	python3 scripts/bench-server.py "$(SERVER_BENCH_PATH)" "$(SERVER_BENCH_OUT)" \
+	  --binary "$(BENCH_BINARY)" --port "$(SERVER_BENCH_PORT)" $(if $(SERVER_BENCH_WORKERS),--workers "$(SERVER_BENCH_WORKERS)") --fetch "$(BENCH_FETCH)" --heap
+
+server-purl-benchmark:
+	python3 scripts/bench-server.py "$(SERVER_BENCH_PURLS)" "$(SERVER_PURL_BENCH_OUT)" \
+	  --binary "$(BENCH_BINARY)" --port "$(SERVER_BENCH_PORT)" $(if $(SERVER_BENCH_WORKERS),--workers "$(SERVER_BENCH_WORKERS)") --fetch "$(BENCH_FETCH)"
+
+server-purl-heap-benchmark:
+	python3 scripts/bench-server.py "$(SERVER_BENCH_PURLS)" "$(SERVER_PURL_BENCH_OUT)" \
 	  --binary "$(BENCH_BINARY)" --port "$(SERVER_BENCH_PORT)" $(if $(SERVER_BENCH_WORKERS),--workers "$(SERVER_BENCH_WORKERS)") --fetch "$(BENCH_FETCH)" --heap
 
 # The mock hopper exercises downloads too; --data-dir would bypass the buffers
@@ -314,7 +324,8 @@ help:
 	@echo "  test-deploy  check runtime prerequisite installation with mock package managers"
 	@echo "  install-precommit  gate commits on lint + test"
 	@echo "  worker         run a worker in the foreground (URL= overrides HOPPER)"
-	@echo "  server-benchmark / server-heap-benchmark   HTTP corpus benchmark (SERVER_BENCH_PATH=)"
+	@echo "  server-benchmark / server-heap-benchmark   HTTP corpus benchmark (SERVER_BENCH_PATH= dir or PURL file)"
+	@echo "  server-purl-benchmark / server-purl-heap-benchmark   HTTP PURL benchmark (SERVER_BENCH_PURLS=)"
 	@echo "  worker-benchmark / worker-heap-benchmark   local hopper benchmark (WORKER_BENCH_PATH=)"
 	@echo "  deploy-worker  git pull, then install + start a worker here (PULL=0 skips the pull)"
 	@echo "  deploy-server  git pull, then install + start a server here (PULL=0 skips the pull)"
