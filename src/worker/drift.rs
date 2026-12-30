@@ -864,14 +864,18 @@ async fn predecessor_with_retry(
 fn is_no_release(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<ResolveError>(),
-        Some(ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease))
+        Some(ResolveError::Unresolved(
+            fletch::fetch::Unresolved::NoRelease
+        ))
     )
 }
 
 fn is_unsupported_registry(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<ResolveError>(),
-        Some(ResolveError::Unresolved(fletch::fetch::Unresolved::Unsupported))
+        Some(ResolveError::Unresolved(
+            fletch::fetch::Unresolved::Unsupported
+        ))
     )
 }
 
@@ -1204,8 +1208,9 @@ mod tests {
 
     #[test]
     fn no_release_is_distinguished_from_unsupported_for_hopper_fallback() {
-        let no_release =
-            anyhow::Error::new(ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease));
+        let no_release = anyhow::Error::new(ResolveError::Unresolved(
+            fletch::fetch::Unresolved::NoRelease,
+        ));
         let unsupported = anyhow::Error::new(ResolveError::Unresolved(
             fletch::fetch::Unresolved::Unsupported,
         ));
