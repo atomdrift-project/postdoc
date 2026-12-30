@@ -417,8 +417,10 @@ async fn maybe_analyze_parallel(
         || cleave::cache::traits_revision_fingerprint() != revision
         || state.overload_mark().is_some()
         || *state.shutdown.borrow()
-        // Only run parallel baseline cleave when foreground has spare CPU slots.
-        || state.cpu.available_permits() == 0
+        // Only run speculative parallel baseline cleave when the server is
+        // lightly loaded; under bursts, foreground requests need every core.
+        || state.active_tasks() > 1
+        || state.cpu.available_permits() < state.config.workers.div_ceil(2)
     {
         return None;
     }
@@ -792,9 +794,9 @@ async fn run_background_compare(
     let (old, analyze_ms, parallel_cleave) = if let Some((old, ms)) = baseline.analyzed.take() {
         (old, ms, true)
     } else {
-        // Yield while every foreground slot is busy so background baseline
-        // cleaves do not oversubscribe a saturated server.
-        while state.active_tasks() >= state.config.workers {
+        // Yield while any foreground request is active so background baseline
+        // cleaves never steal cores from interactive request latency.
+        while state.active_tasks() > 0 {
             if cancel.load(Ordering::Acquire) {
                 state.drift.shed_total.fetch_add(1, Ordering::Relaxed);
                 return;

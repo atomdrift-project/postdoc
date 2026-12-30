@@ -145,11 +145,6 @@ tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
 
 # DEVELOPMENT OVERRIDE — must be commented out before committing.
 #
-# Use the sibling checkouts for the worker pool and archive changes.
-# Remove these patches and refresh the git pins after those changes land.
-
-
-
 [profile.release]
 strip = "debuginfo"
 lto = "thin"

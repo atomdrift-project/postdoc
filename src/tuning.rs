@@ -93,11 +93,14 @@ impl Hardware {
 
     pub(crate) fn server_slots(self) -> NonZeroUsize {
         // Fremont, 36 POSTs at 1/4 clients (2026-12-19): nearest-rank p95
-        // was 2.98/10.28 s at 10 threads and 4 slots, 3.69/10.14 at 6/4,
-        // 3.18/10.60 at 12/18. Four clients all fit. Higher client counts
-        // were not measured. Extrapolate one slot per physical core and
-        // one per GiB after shared state, leaving the pool free to parallelize each request.
-        NonZeroUsize::new(self.cores.min(self.budget_gib.saturating_sub(1)))
+        // was 2.98/10.28 s at 10 threads and 4 slots. On a 12-core host
+        // running 18 real-world PURLs (2026-12-30), 12 slots oversubscribed
+        // private rayon pools ~3x (P50 6.77 s, wall 40.85 s), while 4 slots
+        // (~3 physical cores per request) cut P50 to 2.64 s and improved
+        // throughput (wall 36.44 s). Give each interactive slot ~3 physical
+        // cores (minimum 4 up to core count), bounded by memory budget.
+        let cpu_slots = self.cores.div_ceil(3).max(4).min(self.cores);
+        NonZeroUsize::new(cpu_slots.min(self.budget_gib.saturating_sub(1)))
             .unwrap_or(NonZeroUsize::MIN)
     }
 
@@ -212,7 +215,7 @@ mod tests {
         let above = Hardware::new(Some(6), Some(12), 8 * GIB, None);
         assert_eq!(above.worker_claim_limit(), None);
         assert_eq!(above.worker_slots().get(), 6);
-        assert_eq!(above.server_slots().get(), 5);
+        assert_eq!(above.server_slots().get(), 4);
         assert_eq!(above.rayon_threads(), 12);
     }
 
@@ -223,7 +226,7 @@ mod tests {
         let host = Hardware::new(Some(16), Some(32), 32 * GIB, Some(0));
         assert_eq!(host.analysis_defaults(true), host.analysis_defaults(false));
         assert_eq!(host.worker_slots().get(), 48);
-        assert_eq!(host.server_slots().get(), 16);
+        assert_eq!(host.server_slots().get(), 6);
         assert_eq!(host.worker_claim_limit(), None);
         #[cfg(target_arch = "x86_64")]
         assert_eq!(host.rayon_threads(), 24);

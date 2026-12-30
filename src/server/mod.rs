@@ -1493,6 +1493,7 @@ async fn load_resources(state: Arc<AppState>) {
         };
         // A warmup: its result is not the point, the compiled rules are.
         let _ = cleave::analyze_file(std::path::Path::new("/dev/null"), &opts);
+        cleave::warm_server_file_types();
         tracing::info!(
             queue_ms,
             work_ms = t.elapsed().as_millis(),
