@@ -43,6 +43,9 @@ if cmd in ('make','gmake'):
     with (root/(host+'.calls')).open('a') as output:
         output.write(json.dumps({'cwd':os.getcwd(),'make':cmd,'args':args,'HOPPER':os.environ.get('HOPPER'),'URL':os.environ.get('URL'),'IDLE':os.environ.get('IDLE'),'BIND':os.environ.get('BIND')})+'\n')
     if host=='queue' and os.environ.get('FAIL_QUEUE'): sys.exit(1)
+    # The first FAIL_DEPLOYS deploys of every postdoc host fail.
+    tries=len((root/(host+'.calls')).read_text().splitlines())
+    if host!='queue' and tries<=int(os.environ.get('FAIL_DEPLOYS','0')): sys.exit(1)
     print('No changes; leaving service running'); sys.exit(0)
 if cmd=='curl':
     # The roster fetch writes the dashboard's answer to the file after -o; the
@@ -110,7 +113,7 @@ class RolloutTests(unittest.TestCase):
                    "MIN_FREE_GB": "0", **extra}
             result = subprocess.run(["/bin/sh", str(script)], env=env, text=True, capture_output=True, timeout=30)
             calls = {host: [json.loads(line) for line in (root / (host + ".calls")).read_text().splitlines()]
-                     for host in ("queue", "worker", "server") if (root / (host + ".calls")).exists()}
+                     for host in ("queue", "worker", "server", "controller") if (root / (host + ".calls")).exists()}
             self.files = {path.name: path.read_text() for path in root.glob("*.shell")}
             self.files.update({path.name: path.read_text() for path in root.glob("*.remote")})
             self.tokens = {f"{path.parent.parent.name}/{path.name}": (path.read_text(), path.stat().st_mode & 0o777)
@@ -164,15 +167,22 @@ class RolloutTests(unittest.TestCase):
             {"name": "local", "version": "0.9.5", "last_seen": seen(datetime.timedelta(seconds=5))},
             # aged out of the window
             {"name": "gone:10.0.0.9", "version": "0.9.0", "last_seen": seen(30 * day)},
+            {"name": "gone-lately", "version": "0.9.0", "last_seen": seen(2.1 * day)},
             # a host seen as a worker and, more recently, as a server's idle worker
             {"name": "both:10.0.0.2", "version": "0.9.0", "last_seen": seen(2 * day)},
             {"name": "both-idle", "version": "0.9.5", "last_seen": seen(datetime.timedelta(hours=1))},
+            # a server whose own upload is newer than its idle worker's check-in
+            {"name": "busy", "version": "0.9.5", "last_seen": seen(datetime.timedelta(seconds=1))},
+            {"name": "busy-idle", "version": "0.9.5", "last_seen": seen(datetime.timedelta(minutes=9))},
+            # a server until its idle worker aged out of the window, a worker since
+            {"name": "moved", "version": "0.9.5", "last_seen": seen(datetime.timedelta(seconds=5))},
+            {"name": "moved-idle", "version": "0.9.0", "last_seen": seen(30 * day)},
         ]
         result, calls = self.exercise(hosts="", phases="workers servers", DRY_RUN="1",
                                       ROLLOUT_TEST_WORKERS=json.dumps(fleet))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("workers: worker\n", result.stdout)
-        self.assertIn("servers: both server\n", result.stdout)
+        self.assertIn("workers: moved worker\n", result.stdout)
+        self.assertIn("servers: both busy server\n", result.stdout)
         self.assertNotIn("local", result.stdout)
         self.assertNotIn("gone", result.stdout)
         self.assertEqual(calls, {}, "a dry run must deploy nothing")
@@ -267,6 +277,39 @@ class RolloutTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("BATCH is 1", result.stderr)
         self.assertEqual(calls, {})
+
+    def test_a_failed_deploy_is_tried_once_more(self):
+        result, calls = self.exercise(phases="workers servers", FAIL_DEPLOYS="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([call["args"] for call in calls["worker"]], [["deploy-worker", "PULL=0"]] * 2)
+        self.assertEqual([call["args"] for call in calls["server"]], [["deploy-server", "PULL=0"]] * 2)
+        self.assertRegex(result.stdout, r"worker: ok \(\d+s\), on the second try")
+
+    def test_a_deploy_that_fails_twice_is_a_failure(self):
+        result, calls = self.exercise(hosts="worker", phases="workers", FAIL_DEPLOYS="2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls["worker"]), 2)
+        self.assertRegex(result.stdout, r"worker +FAILED")
+
+    def test_the_steam_deck_is_deployed_from_sneaky_steam_though_hopper_has_not_seen_it(self):
+        fleet = [{"name": "worker", "version": "0.9.5", "last_seen": seen(datetime.timedelta(seconds=5))}]
+        with tempfile.TemporaryDirectory(prefix="sneaky-steam-") as steam:
+            result, calls = self.exercise(hosts="", phases="workers", STEAM_DIR=steam, FAIL_DEPLOYS="1",
+                                          ROLLOUT_TEST_WORKERS=json.dumps(fleet))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("workers: worker steamdeck\n", result.stdout)
+        self.assertEqual([call["args"] for call in calls["controller"]], [["-C", steam, "deploy"]] * 2)
+        self.assertNotIn("steamdeck.shell", self.files, "the deck has no postdoc checkout to drive over ssh")
+        self.assertRegex(result.stdout, r"steamdeck +ok")
+
+    def test_the_steam_deck_is_left_out_when_skipped_or_when_other_hosts_are_named(self):
+        fleet = [{"name": "worker", "version": "0.9.5", "last_seen": seen(datetime.timedelta(seconds=5))}]
+        with tempfile.TemporaryDirectory(prefix="sneaky-steam-") as steam:
+            for extra in ({"hosts": "", "SKIP": "steamdeck"}, {"hosts": "worker"}):
+                result, calls = self.exercise(phases="workers", STEAM_DIR=steam,
+                                              ROLLOUT_TEST_WORKERS=json.dumps(fleet), **extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(set(calls), {"worker"})
 
     def test_empty_tokens_pushes_nothing(self):
         result, calls = self.exercise(hosts="worker", phases="workers", tokens={"rules": "r\n"}, TOKENS="")

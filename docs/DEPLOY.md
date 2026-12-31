@@ -471,14 +471,15 @@ Ordering is the point:
 | `SKIP` | | Hosts to leave alone. |
 | `PHASES` | `hopper workers servers` | Which phases run. `PHASES="workers servers"` skips the queue. |
 | `BATCH` | `0` | `1` deploys every server at once. |
-| `DAYS` | `7` | How far back a check-in still counts. |
+| `DAYS` | `2` | How far back a check-in still counts. |
 | `HOPPER_NODE` | `10.9.8.10` | The ssh host for hopper. |
 | `HOPPER_HEALTH` | `http://127.0.0.1:8081/_/ready` | Hopper's health URL, on that host. |
 | `HOPPER_DASH` | `http://$HOPPER_NODE:8082` | Hopper's dashboard; its `/workers.json` is the roster. |
 | `URL` | | A hopper address for every host, over each host's own. |
+| `STEAM_DIR` | `../sneaky-steam` | The checkout the Steam Deck is deployed from. Without one, the deck is left out. |
 | `TOKENS` | `rules llm` | `~/.tok` files pushed to each host. Empty for none. |
 | `MIN_FREE_GB` | `20` | Free disk a host must have before it is built on. |
-| `TIMEOUT` | `1800` | Seconds before a wedged deploy is cut loose. |
+| `TIMEOUT` | `1800` | Seconds before a wedged deploy is cut loose, counting its second try. |
 | `HEALTH_ADDR` | `127.0.0.1:49999` | Where a server answers `/_/health`. |
 | `HEALTH_WAIT` | `300` | Seconds a server may take to come back. |
 | `HEALTH_UPTIME` | `600` | Largest `uptime_secs` still counted as a restart. |
@@ -488,8 +489,18 @@ Ordering is the point:
 **Discovery** reads hopper's roster for anything that checked in within
 `DAYS`. A server is told from a worker by the `-idle` suffix its idle
 worker registers under: the server spawns that worker from its own binary,
-so the convention carries over from scan. The host running the rollout is
-always skipped; it would be cutting the connection driving it.
+so the convention carries over from scan. A server also uploads its own
+results under its plain hostname, so any `-idle` check-in within `DAYS`
+makes the host a server, even when the plain name was seen more recently.
+The host running the rollout is always skipped; it would be cutting the
+connection driving it.
+
+**The Steam Deck** has no postdoc checkout and no system service, so rollout
+runs `make deploy` in `STEAM_DIR` for it instead, which builds postdoc on
+another host and installs it on the deck. It goes out with the workers even
+when hopper has not seen it within `DAYS`, because its worker stops whenever
+somebody is playing. `SKIP=steamdeck` leaves it alone, and `HOSTS=steamdeck`
+deploys nothing else.
 
 **What runs on a host is decided by what is installed there**, not by the
 roster: `/etc/systemd/system/postdoc-worker.service`,
@@ -521,6 +532,11 @@ same file the deploy installs from. A server that failed to restart answers
 happily with the old binary, and that is exactly the failure worth catching
 before touching the next one.
 
+A `make deploy-worker` or `make deploy-server` that fails is run once more
+in the same session, as is the Steam Deck's `make deploy`; the host is
+reported as `ok, on the second try` or `FAILED`. Hopper's own deploy is not
+retried.
+
 Each host gets a timeout with a killer subshell, so one wedged deploy
 cannot hold the rollout. The summary table exits non-zero if any host is
 not `ok`.
@@ -529,7 +545,7 @@ not `ok`.
 session. One whose session is not elevated shows up as FAILED, with `run
 this from an elevated prompt` in the summary's log tail.
 
-**Not carried over** from scan's rollout: the Steam Deck binary push, the
+**Not carried over** from scan's rollout: the
 ad-hoc macOS launch, and the beamline pinned-query check that asks a known
 coordinate for a known verdict after a rollout. That last one is a good
 end-to-end proof and is worth adding back.

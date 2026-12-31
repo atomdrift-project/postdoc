@@ -25,8 +25,16 @@
 # it changed. A rotated token is then one rollout away from the whole fleet.
 # The token travels inside the ssh session's stdin, never on a command line.
 #
+# The Steam Deck is a worker with no postdoc checkout and no system service:
+# `make deploy` in the sneaky-steam checkout beside this one builds postdoc for
+# it on another host and installs it. It goes out with the workers whether or
+# not hopper has seen it lately, since its worker stops whenever somebody plays.
+# SKIP=steamdeck leaves it alone.
+#
+# A postdoc deploy that fails is run once more before its host counts as FAILED.
+#
 # Env:
-#   DAYS          how far back a check-in still counts        (default 7)
+#   DAYS          how far back a check-in still counts        (default 2)
 #   BATCH         1 deploys every server at once, as workers are;
 #                 0 deploys servers one at a time, health-gated (default 0)
 #   HOSTS         space-separated hosts, skipping discovery
@@ -38,9 +46,12 @@
 #   HOPPER_DASH   hopper's dashboard, whose /workers.json is the roster
 #                 (default http://$HOPPER_NODE:8082)
 #   MIN_FREE_GB   free disk a host must have before it is built on  (default 20)
+#   STEAM_DIR     the sneaky-steam checkout (default ../sneaky-steam beside this
+#                 repo); without one, the Steam Deck is left out
 #   TOKENS        ~/.tok files pushed to each postdoc host, empty for none
 #                 (default "rules llm"; a name with no local file is skipped)
-#   TIMEOUT       seconds before a wedged deploy is cut loose (default 1800)
+#   TIMEOUT       seconds before a wedged deploy is cut loose, counting its
+#                 second try (default 1800)
 #   HEALTH_ADDR   where a server answers /_/health   (default 127.0.0.1:49999)
 #   HEALTH_WAIT   seconds a server may take to come back      (default 300)
 #   HEALTH_UPTIME largest uptime_secs still counted as a restart (default 600)
@@ -50,7 +61,7 @@
 set -eu
 [ -n "${TRACE:-}" ] && set -x
 
-DAYS="${DAYS:-7}"
+DAYS="${DAYS:-2}"
 BATCH="${BATCH:-0}"
 HOSTS="${HOSTS:-}"
 SKIP="${SKIP:-}"
@@ -65,6 +76,7 @@ HEALTH_WAIT="${HEALTH_WAIT:-300}"
 HEALTH_UPTIME="${HEALTH_UPTIME:-600}"
 MIN_FREE_GB="${MIN_FREE_GB:-20}"
 TOKENS="${TOKENS-rules llm}"
+STEAM_DIR="${STEAM_DIR:-$(dirname "$0")/../../sneaky-steam}"
 
 log()  { printf '==> %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
@@ -131,14 +143,16 @@ if [ -z "$HOSTS" ]; then
         die "could not reach $HOPPER_DASH/workers.json; check HOPPER_DASH, or pass HOSTS"
     # A hopper that predates the route answers every path with the dashboard
     # page, which is a 200 and not JSON.
-    # A server's embedded idle worker checks in as `<host>-idle`, so the suffix
-    # is what separates a server from a worker. Newest check-in per host wins.
+    # A server checks in under two names: `<host>-idle` for its embedded idle
+    # worker, and plain `<host>` for the results it uploads itself. Only a
+    # server has the first, so one `-idle` check-in in the window settles it,
+    # however much newer the plain name is.
     # `local` is hopper's own built-in worker: it is redeployed with hopper, and
     # is not a host that can be reached.
     roster=$(python3 -I -c '
 import datetime, json, re, sys
 cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=float(sys.argv[1]))
-newest = {}
+names = {}
 try:
     workers = json.load(open(sys.argv[2]))
 except ValueError:
@@ -150,12 +164,16 @@ for w in workers:
     seen = re.sub(r"(\.\d{6})\d+", r"\1", w["last_seen"]).replace("Z", "+00:00")
     seen = datetime.datetime.fromisoformat(seen)
     host = name[: -len("-idle")] if name.endswith("-idle") else name
-    if seen >= cutoff and (host not in newest or seen > newest[host][0]):
-        newest[host] = (seen, name)
-print("\n".join(name for _, name in sorted(newest.values(), key=lambda v: v[1])))
+    if seen >= cutoff and (name != host or host not in names):
+        names[host] = name
+print("\n".join(sorted(names.values())))
 ' "$DAYS" "$work/workers.json") ||
         die "$HOPPER_DASH/workers.json is not a worker list: is hopper older than that route? run PHASES=hopper first, or pass HOSTS"
     [ -n "$roster" ] || die "hopper has seen no workers in the last $DAYS days"
+    case " $(echo $roster) " in
+    *" steamdeck "*) ;;
+    *) [ ! -d "$STEAM_DIR" ] || roster="$roster steamdeck" ;;
+    esac
 else
     roster="$HOSTS"
 fi
@@ -336,6 +354,15 @@ rollout_refresh_tokens
 mk=make
 [ "$(uname -s)" != FreeBSD ] || mk=gmake
 
+# One more try, because what fails is mostly passing: a registry or a mirror
+# that dropped a download. The tree is already in place, so nothing is refetched
+# and what did compile is kept.
+deploy() {
+    $mk "$1" PULL=0 && return
+    echo "$1 failed; trying once more"
+    $mk "$1" PULL=0
+}
+
 if [ -n "$server_unit" ]; then
     config=/etc/postdoc/serve.json
     case "$(uname -s)" in FreeBSD|Darwin) config=/usr/local/etc/postdoc/serve.json ;; esac
@@ -353,7 +380,7 @@ if [ -n "$server_unit" ]; then
     . "$saved"
     rm -f "$saved"
     if [ -n "${ROLLOUT_URL:-}" ]; then HOPPER=$ROLLOUT_URL; export HOPPER; fi
-    $mk deploy-server PULL=0
+    deploy deploy-server
 elif [ -n "$worker_unit" ]; then
     config=/etc/postdoc/worker.json
     case "$(uname -s)" in FreeBSD|Darwin) config=/usr/local/etc/postdoc/worker.json ;; esac
@@ -376,7 +403,7 @@ elif [ -n "$worker_unit" ]; then
     fi
     # Unset, not empty: an address nobody named is the Makefile's default.
     if [ -n "${URL:-}" ]; then export URL; else unset URL; fi
-    $mk deploy-worker PULL=0
+    deploy deploy-worker
 else
     exit 91
 fi
@@ -397,43 +424,56 @@ connect() {
     return 1
 }
 
+# The deck's deploy runs here and does its own ssh. MAKEFLAGS is cleared so that
+# `make rollout`'s own flags and variables stay out of the other Makefile.
+deploy_deck() {
+    [ -d "$STEAM_DIR" ] || { echo "no sneaky-steam checkout at $STEAM_DIR"; return 90; }
+    MAKEFLAGS='' make -C "$STEAM_DIR" deploy && return
+    echo "deploy failed; trying once more"
+    MAKEFLAGS='' make -C "$STEAM_DIR" deploy
+}
+
 deploy_host() {
     host="$1"
     logfile="$work/$host.log"
     started=$(date +%s)
 
     role=${2:-postdoc}
-    # The deploy script is POSIX sh fed over stdin. A Windows host's ssh login
-    # shell is cmd.exe: it has no `sh` on PATH, so Git for Windows' is run by
-    # its 8.3 path (no quoting needed), and that sh starts with only the Windows
-    # PATH, which lacks the Git coreutils (uname, mktemp, ...) the script uses.
-    if ssh $SSH_OPTS -- "$host" 'sh -c "exit 0"' >/dev/null 2>&1; then
-        remote_sh='sh -s'
-        remote_path=''
+    if [ "$host" = steamdeck ]; then
+        deploy_deck >"$logfile" 2>&1 </dev/null &
     else
-        remote_sh='C:\Progra~1\Git\usr\bin\sh.exe -s'
-        remote_path='PATH=/usr/bin:$PATH; export PATH'
-    fi
-    # Quote values as shell data in stdin rather than interpolating an ssh command.
-    {
-        [ -z "$remote_path" ] || printf '%s\n' "$remote_path"
-        printf "ROLLOUT_MIN_FREE_GB='%s'\n" "$MIN_FREE_GB"
-        printf "ROLLOUT_URL='%s'\n" "$(printf '%s' "$URL" | sed "s/'/'\\\\''/g")"
-        printf "ROLLOUT_HOPPER_HEALTH='%s'\n" "$(printf '%s' "$HOPPER_HEALTH" | sed "s/'/'\\\\''/g")"
-        # Each token is streamed by sed straight from its file into a quoted
-        # argument, so it never sits in a variable, an argv, or a TRACE line.
-        # Hopper is not a postdoc host and is sent none of them.
-        if [ "$role" != hopper ]; then
-            printf 'rollout_refresh_tokens() {\n'
-            for name in $refresh; do
-                printf "    write_token %s '" "$name"
-                sed "s/'/'\\\\''/g" "$HOME/.tok/$name"
-                printf "'\n"
-            done
-            printf '    :\n}\n'
+        # The deploy script is POSIX sh fed over stdin. A Windows host's ssh login
+        # shell is cmd.exe: it has no `sh` on PATH, so Git for Windows' is run by
+        # its 8.3 path (no quoting needed), and that sh starts with only the Windows
+        # PATH, which lacks the Git coreutils (uname, mktemp, ...) the script uses.
+        if ssh $SSH_OPTS -- "$host" 'sh -c "exit 0"' >/dev/null 2>&1; then
+            remote_sh='sh -s'
+            remote_path=''
+        else
+            remote_sh='C:\Progra~1\Git\usr\bin\sh.exe -s'
+            remote_path='PATH=/usr/bin:$PATH; export PATH'
         fi
-        remote_script "$role"
-    } | ssh $SSH_OPTS -- "$host" $remote_sh >"$logfile" 2>&1 &
+        # Quote values as shell data in stdin rather than interpolating an ssh command.
+        {
+            [ -z "$remote_path" ] || printf '%s\n' "$remote_path"
+            printf "ROLLOUT_MIN_FREE_GB='%s'\n" "$MIN_FREE_GB"
+            printf "ROLLOUT_URL='%s'\n" "$(printf '%s' "$URL" | sed "s/'/'\\\\''/g")"
+            printf "ROLLOUT_HOPPER_HEALTH='%s'\n" "$(printf '%s' "$HOPPER_HEALTH" | sed "s/'/'\\\\''/g")"
+            # Each token is streamed by sed straight from its file into a quoted
+            # argument, so it never sits in a variable, an argv, or a TRACE line.
+            # Hopper is not a postdoc host and is sent none of them.
+            if [ "$role" != hopper ]; then
+                printf 'rollout_refresh_tokens() {\n'
+                for name in $refresh; do
+                    printf "    write_token %s '" "$name"
+                    sed "s/'/'\\\\''/g" "$HOME/.tok/$name"
+                    printf "'\n"
+                done
+                printf '    :\n}\n'
+            fi
+            remote_script "$role"
+        } | ssh $SSH_OPTS -- "$host" $remote_sh >"$logfile" 2>&1 &
+    fi
     ssh_pid=$!
     # A wedged deploy must not hold the whole rollout. The killer races the
     # deploy and loses in the normal case. Its trap takes the sleep down with it
@@ -444,7 +484,8 @@ deploy_host() {
         sleep "$TIMEOUT" &
         nap=$!
         wait "$nap"
-        kill "$ssh_pid"
+        # The deck's deploy is a shell with make under it; both have to go.
+        kill "$ssh_pid" $(pgrep -P "$ssh_pid")
     ) >/dev/null 2>&1 &
     killer=$!
 
@@ -455,8 +496,11 @@ deploy_host() {
     elapsed=$(( $(date +%s) - started ))
 
     case "$rc" in
-    0)  echo "$host ok" > "$work/$host.status"; log "$host: ok (${elapsed}s)" ;;
-    90) echo "$host no-repo" > "$work/$host.status"; warn "$host: no postdoc checkout" ;;
+    0)
+        echo "$host ok" > "$work/$host.status"
+        log "$host: ok (${elapsed}s)$(grep -q 'failed; trying once more' "$logfile" && echo ', on the second try')"
+        ;;
+    90) echo "$host no-repo" > "$work/$host.status"; warn "$host: no checkout to deploy from" ;;
     91) echo "$host no-service" > "$work/$host.status"; warn "$host: no postdoc service installed" ;;
     *)
         if [ "$elapsed" -ge "$TIMEOUT" ]; then
@@ -511,7 +555,9 @@ await_health() {
 # for a touch of a hardware key; the deploys then share them and run together.
 deploy_together() {
     log "Opening connections — touch your key when prompted"
-    for host in $1; do connect "$host" || true; done
+    for host in $1; do
+        [ "$host" = steamdeck ] || connect "$host" || true
+    done
     log "Deploying $(echo "$1" | wc -w | tr -d ' ') hosts in parallel"
     for host in $1; do
         [ -f "$work/$host.status" ] || deploy_host "$host" &
