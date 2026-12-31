@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         interpret: None,
         fetch: scan::fetch::FetchPolicy::default(),
         zip_passwords: scan::ArchivePasswords::default(),
+        drift: scan::DriftMode::Off,
     };
     let label = filename(&new);
     let analysis = || Analysis {

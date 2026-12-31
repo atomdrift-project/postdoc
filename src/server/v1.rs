@@ -1563,6 +1563,7 @@ mod tests {
             why: None,
             label: None,
             hits: Vec::new(),
+            drift: None,
         });
         for url in [
             "https://registry.npmjs.org/url-alias-test/-/url-alias-test-1.0.0.tgz",
@@ -1676,6 +1677,7 @@ mod tests {
             why: None,
             label: None,
             hits: Vec::new(),
+            drift: None,
         });
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
