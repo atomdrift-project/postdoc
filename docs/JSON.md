@@ -25,25 +25,31 @@ what is listed here.
 ## The drift jurors
 
 When fletch finds a predecessor for a claimed package release, scan records
-drift on the artifact's first file line. Hopper removes its stored drift
-opinions during an ordinary renewal that omits them.
+drift on the artifact's first file line. Hopper keeps its stored drift
+opinions during an ordinary renewal that omits them all, and a new comparison
+replaces the whole set.
 
 ```json
+"drift_traits":{"class":"hostile","fires_at":25,"base":"9e1c…","patch":"f3a9…","engine":"3.4.2","trait_id":"objectives/…::gains-hook"},
 "drift_heuristic":{"class":"hostile","fires_at":25,"base":"9e1c…","patch":"f3a9…","engine":"3.4.2"},
-"drift_llm":{"class":"suspicious","fires_at":550,"base":"9e1c…","patch":"f3a9…","risk":8,"reason":"Adds a new install step"}
+"drift_llm":{"class":"suspicious","fires_at":550,"base":"9e1c…","patch":"f3a9…","corroborated":false,"reason":"Adds a new install step"}
+"drift_ml":{"class":"benign","fires_at":-1,"base":"9e1c…","patch":"f3a9…","engine":"3.4.2","prob":0.02,"model":"v28.23"}
 ```
 
 | Field | Juror | Meaning |
 | --- | --- | --- |
-| `class` | both | `benign`, `suspicious` or `hostile` on scan's scale |
-| `base` | both | SHA-256 of the baseline artifact |
-| `patch` | both | SHA-256 of the rendered patch |
-| `fires_at` | both | placement of the juror's opinion on scan's level grid |
-| `engine` | `drift_heuristic` | scan version |
-| `risk`, `reason` | `drift_llm` | model's release risk from 0 to 10 and its summary |
+| `class` | all | `benign`, `suspicious` or `hostile` on scan's scale |
+| `base` | all | SHA-256 of the baseline artifact |
+| `patch` | all | SHA-256 of the rendered patch |
+| `fires_at` | all | placement of the juror's opinion on scan's level grid |
+| `engine` | `drift_traits`, `drift_heuristic`, `drift_ml` | scan version |
+| `trait_id`, `path`, `reason` | `drift_traits`, `drift_heuristic` | strongest evidence, when not benign |
+| `corroborated`, `reason` | `drift_llm` | whether the cited evidence was verified, and the model's summary |
+| `prob`, `model` | `drift_ml` | the file model's score for the changed content alone, and its version |
 
-Each object fits hopper's 900-byte limit. The artifact's `verdict` and the
-member lines carry scan's ordinary analysis.
+Each object fits hopper's 900-byte limit. The artifact's `verdict` blends
+these votes with scan's own (scan's `docs/grading.md`), and `verdict.by` can name
+any of them. Member lines carry scan's ordinary analysis.
 
 ## Other scanners
 

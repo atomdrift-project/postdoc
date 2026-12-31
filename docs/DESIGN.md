@@ -18,10 +18,11 @@ past 48 hours can serve Prism. When that verdict needs a refresh, the worker
 classifies the baseline from its in-memory analysis and uploads it alongside
 the new release, using the normal result upload. The comparison uses both
 in-memory reports under the current ruleset. The resulting
-`drift_heuristic` uses the trait floor on diff-rule findings. When the worker has an interpreter configured, it
-can also record `drift_llm`. Both opinions name the baseline digest and the
-patch digest. The ordinary verdict remains the outcome of scan's file
-analysis. See [JSON.md](JSON.md) for the wire fields.
+`drift_traits` uses the trait floor on diff-rule findings, and
+`drift_heuristic` is scan's built-in heuristic. `drift_ml` is the file model's
+reading of the changed content alone. When the worker has an interpreter
+configured, it can also record `drift_llm`. Every opinion names the baseline
+digest and the patch digest, and scan blends them into the artifact's verdict. See [JSON.md](JSON.md) for the wire fields.
 
 A failed baseline lookup or comparison leaves the ordinary result available
 for upload. The server's interactive analysis does not fetch a baseline.
