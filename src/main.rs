@@ -205,6 +205,9 @@ impl DaemonArgs {
 // Scan's `--format` chooses interactive output (and its help describes
 // `--local` / OpenHash behavior); postdoc serves JSON and never reads it.
 #[command(mut_arg("format", |arg| arg.hide(true)))]
+// Scan's `--drift` compares releases inside one scan. postdoc never reads it:
+// its server runs its own comparison (`server::drift`), its workers none.
+#[command(mut_arg("drift", |arg| arg.hide(true)))]
 // The fleet analyzes with the zero-day feed. See `feed_choice`.
 #[command(mut_arg("feed", |arg| arg.default_value("zero-day")))]
 struct Cli {
