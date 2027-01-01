@@ -24,8 +24,17 @@ reading of the changed content alone. When the worker has an interpreter
 configured, it can also record `drift_llm`. Every opinion names the baseline
 digest and the patch digest, and scan blends them into the artifact's verdict. See [JSON.md](JSON.md) for the wire fields.
 
+The server makes the same comparison for package URLs that name a version. It
+looks up the predecessor while it analyzes the new release, and waits at most
+250 ms for it once that analysis is done. If the baseline is analyzed by then,
+the response includes the drift opinions. Otherwise the server responds
+without them, finishes in the background when no request is active, and sends
+Hopper an amended result. It drops background comparisons when it is
+overloaded, short of memory, or shutting down. The
+`postdoc.drift.comparisons` metric counts each outcome.
+
 A failed baseline lookup or comparison leaves the ordinary result available
-for upload. The server's interactive analysis does not fetch a baseline.
+for upload.
 
 ## September 2026 proposal
 

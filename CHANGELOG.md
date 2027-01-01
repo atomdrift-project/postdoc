@@ -2,6 +2,26 @@
 
 All notable changes to postdoc. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.7.0 (2027-01-01)
+
+### Features
+
+- The server now compares package releases with their predecessor, answering first and amending Hopper if the comparison runs late.
+- Diff rules now cast their own `drift_traits` vote, instead of sharing a ballot with the built-in drift heuristic.
+- New `postdoc.drift.comparisons` metric counts comparisons by outcome, including the ones shed under load.
+- Rollouts retry a failed deploy once, since most failures are just a mirror dropping a download.
+
+### Fixes
+
+- ClamAV deploys on macOS now manage group membership with `dseditgroup`, and never add the service user to admin groups.
+- Rollouts no longer mistake a server for a worker when its plain hostname checked in more recently.
+
+### Optimizations
+
+- Servers with 12 or more cores run fewer concurrent analyses; median latency fell from 6.8 to 1.7 seconds.
+- Servers load common models and rule indexes before reporting ready, so the first caller no longer pays for them.
+- Idle servers keep compiled regexes until memory passes half its limit, instead of discarding them after every quiet moment.
+
 ## 1.6.1 (2026-12-29)
 
 ### Features
