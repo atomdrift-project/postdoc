@@ -10,17 +10,25 @@ All notable changes to postdoc. Versions follow [semantic versioning](https://se
 - Diff rules now cast their own `drift_traits` vote, instead of sharing a ballot with the built-in drift heuristic.
 - New `postdoc.drift.comparisons` metric counts comparisons by outcome, including the ones shed under load.
 - Rollouts retry a failed deploy once, since most failures are just a mirror dropping a download.
+- Analysis moves to scan 3.5, which reads code embedded in YAML, such as ConfigMaps, Tekton steps, and Nuclei templates.
+- PowerShell is recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
 
 ### Fixes
 
 - ClamAV deploys on macOS now manage group membership with `dseditgroup`, and never add the service user to admin groups.
-- Rollouts no longer mistake a server for a worker when its plain hostname checked in more recently.
+- Tarballs split into several compressed streams are now read to the end; everything after the first used to go unscanned.
+- Compressing a lone file no longer softens its verdict; gzip is not an alibi.
+- Resembling well-known software no longer earns leniency on hostile findings; only a verified signature does.
+- APKs stuffed with encrypted filler, bogus compression methods, or padded manifests are now read the way Android reads them.
+- The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.
 
 ### Optimizations
 
 - Servers with 12 or more cores run fewer concurrent analyses; median latency fell from 6.8 to 1.7 seconds.
 - Servers load common models and rule indexes before reporting ready, so the first caller no longer pays for them.
 - Idle servers keep compiled regexes until memory passes half its limit, instead of discarding them after every quiet moment.
+- The model now walks four decision trees at once, and the scores match the old ones bit for bit.
+- Identical files shipped in both a wheel and an sdist are analyzed once, not twice.
 
 ## 1.6.1 (2026-12-29)
 
